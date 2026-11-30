@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ESP Radio Transmitter</title>
+<link rel="icon" href="data:,">
 <style>
 body{font:16px system-ui,sans-serif;max-width:480px;margin:32px auto;padding:0 16px;color:#20242a}
 label{display:block;margin:14px 0 5px}
@@ -18,6 +19,7 @@ small{display:block;color:#555;margin-top:8px}
 </head>
 <body>
 <h1>ESP Radio Transmitter</h1>
+<p id="back" hidden><a href="/">Bluetooth Settings</a></p>
 <h2>Network Settings</h2>
 <p id="network">Loading...</p>
 <form id="settings">
@@ -58,6 +60,7 @@ async function load(){
     if (!res.ok) throw Error(await res.text());
     const c = await res.json();
     token = c.token;
+    $('back').hidden = c.setup;
     $('network').textContent = (c.setup ? 'Setup mode' : 'Connected to ' + c.ssid) + ' | IP: ' + c.current_ip;
     for (const key of ['ssid','ip','mask','gateway','dns']) $(''+key).value = c[key] || '';
     $('mode').value = c.static ? 'static' : 'dhcp';

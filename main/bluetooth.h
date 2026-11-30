@@ -1,0 +1,7 @@
+#pragma once
+#include "esp_err.h"
+#include "esp_http_server.h"
+
+esp_err_t bluetooth_init(void);
+esp_err_t bluetooth_status_handler(httpd_req_t *req);
+esp_err_t bluetooth_action_handler(httpd_req_t *req, const char *token);

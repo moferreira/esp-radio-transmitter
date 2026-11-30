@@ -1,4 +1,4 @@
-/* ESP Radio Transmitter - network provisioning (phase 1). */
+/* ESP Radio Transmitter - network and web server. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -22,6 +22,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "cJSON.h"
+#include "bluetooth.h"
 
 #define SETUP_SSID "ESP-Radio-Setup"
 #define CONNECT_TIMEOUT_US (30LL * 1000000)
@@ -41,12 +42,14 @@ typedef struct {
 
 static network_config_t cfg;
 static bool setup_mode;
+static bool bluetooth_available;
 static esp_netif_t *sta, *ap;
 static EventGroupHandle_t events;
 static httpd_handle_t server;
 static char token[33];
 
 extern const unsigned char network_html_start[] asm("_binary_network_html_start");
+extern const unsigned char bluetooth_html_start[] asm("_binary_bluetooth_html_start");
 
 static bool load_config(void)
 {
@@ -151,6 +154,28 @@ static esp_err_t page_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, (const char *)network_html_start);
+}
+
+static esp_err_t home_handler(httpd_req_t *req)
+{
+    if (setup_mode || !bluetooth_available) return page_handler(req);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, (const char *)bluetooth_html_start);
+}
+
+static esp_err_t bt_get_handler(httpd_req_t *req)
+{
+    if (setup_mode || !bluetooth_available)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bluetooth unavailable in setup mode");
+    return bluetooth_status_handler(req);
+}
+
+static esp_err_t bt_post_handler(httpd_req_t *req)
+{
+    if (setup_mode || !bluetooth_available)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bluetooth unavailable in setup mode");
+    return bluetooth_action_handler(req, token);
 }
 
 static void add_ip(cJSON *root, const char *key, uint32_t addr)
@@ -312,9 +337,13 @@ static void start_web(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 8192;
+    config.max_uri_handlers = 8;
     ESP_ERROR_CHECK(httpd_start(&server, &config));
     const httpd_uri_t routes[] = {
-        { .uri = "/", .method = HTTP_GET, .handler = page_handler },
+        { .uri = "/", .method = HTTP_GET, .handler = home_handler },
+        { .uri = "/network", .method = HTTP_GET, .handler = page_handler },
+        { .uri = "/api/bluetooth", .method = HTTP_GET, .handler = bt_get_handler },
+        { .uri = "/api/bluetooth", .method = HTTP_POST, .handler = bt_post_handler },
         { .uri = "/api/config", .method = HTTP_GET, .handler = config_handler },
         { .uri = "/api/scan", .method = HTTP_GET, .handler = scan_handler },
         { .uri = "/api/config", .method = HTTP_POST, .handler = save_handler }
@@ -380,6 +409,9 @@ void app_main(void)
         return;
     }
     ESP_LOGI(TAG, "Network ready; HTTP server on port 80");
+    esp_err_t bt_err = bluetooth_init();
+    bluetooth_available = bt_err == ESP_OK;
+    if (!bluetooth_available) ESP_LOGE(TAG, "Bluetooth initialization failed: %s", esp_err_to_name(bt_err));
     start_web();
 
     /* Recover after a later network loss, using the same 30-second budget. */

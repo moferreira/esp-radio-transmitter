@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP Radio Transmitter</title>
+<link rel="icon" href="data:,">
+<style>
+body{font:16px system-ui,sans-serif;max-width:520px;margin:32px auto;padding:0 16px;color:#20242a}
+button,select{box-sizing:border-box;font:inherit;width:100%;padding:10px;border:1px solid #aaa;border-radius:4px}
+button{margin-top:10px;background:#215b95;color:white;border:0;cursor:pointer}
+button:disabled,select:disabled{opacity:.55;cursor:default}
+label{display:block;margin:18px 0 6px}
+small{display:block;color:#555;margin-top:8px}
+#status,#peer,#message{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<h1>ESP Radio Transmitter</h1>
+<p><a href="/network">Network Settings</a></p>
+<h2>Bluetooth Settings</h2>
+<p id="status">Loading...</p>
+<p id="peer"></p>
+<button id="scan" disabled>Scan devices</button>
+<label for="devices">Bluetooth devices</label>
+<select id="devices" disabled><option value="">Select a device</option></select>
+<small>Put your speaker into pairing mode before scanning. Disconnect first to scan again.</small>
+<button id="connect" disabled>Connect</button>
+<button id="disconnect" disabled>Disconnect</button>
+<button id="forget" disabled>Forget device</button>
+<button id="test" disabled>Test Audio (5 seconds)</button>
+<small>Keep the speaker volume low during the test.</small>
+<p id="message" role="status"></p>
+<script>
+const $ = id => document.getElementById(id);
+let token='', state=null, busy=false, loading=false, actionError='';
+function controls(){
+  const s=state;
+  const usable=!!token && !!s && s.ready && !busy && !s.forgetting;
+  const idle=usable && !s.scanning && s.state==='disconnected';
+  $('scan').disabled=!idle;
+  $('devices').disabled=!idle || $('devices').options.length<2;
+  $('connect').disabled=!idle || !$('devices').value;
+  $('disconnect').disabled=!usable || s.scanning || !(
+    s.state==='connected' || s.state==='connecting' || (s.state==='disconnected' && s.auto_connect));
+  $('forget').disabled=!usable || s.scanning || !s.saved.mac ||
+    !['connected','disconnected'].includes(s.state);
+  $('test').disabled=!usable || s.state!=='connected' || s.testing;
+}
+$('devices').addEventListener('change',controls);
+async function refresh(){
+  if(loading || busy)return;
+  loading=true;
+  try{
+    const res=await fetch('/api/bluetooth',{cache:'no-store'});
+    if(!res.ok)throw Error(await res.text());
+    state=await res.json();
+    $('status').textContent='Status: '+(state.scanning?'scanning':state.state);
+    $('peer').textContent='Saved device: '+(state.saved.mac?
+      (state.saved.name||'Unknown')+' ('+state.saved.mac+')':'None');
+    if(state.target.mac && state.state!=='disconnected'){
+      $('peer').textContent+=' | Current: '+(state.target.name||state.target.mac);
+    }
+    const selected=$('devices').value;
+    const entries=new Map();
+    if(state.saved.mac)entries.set(state.saved.mac,state.saved);
+    state.devices.forEach(d=>entries.set(d.mac,d));
+    const list=[...entries.values()].sort((a,b)=>(b.rssi??-128)-(a.rssi??-128));
+    $('devices').replaceChildren(new Option('Select a device',''));
+    list.forEach(d=>$('devices').add(new Option((d.name||'Unknown')+' — '+d.mac+
+      (d.rssi==null?'':' ('+d.rssi+' dBm)'),d.mac)));
+    if(entries.has(selected))$('devices').value=selected;
+    else if(state.saved.mac)$('devices').value=state.saved.mac;
+    $('message').textContent=actionError||state.message;
+  }catch(e){state=null;$('status').textContent=e.message;}
+  finally{loading=false;controls();}
+}
+async function action(name){
+  if(busy)return;
+  if(name==='forget' && !confirm('Forget the saved Bluetooth device?'))return;
+  busy=true;actionError='';controls();
+  try{
+    const res=await fetch('/api/bluetooth',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({token,action:name,mac:$('devices').value})});
+    if(!res.ok)throw Error(await res.text());
+  }catch(e){actionError=e.message;}
+  finally{busy=false;await refresh();}
+}
+for(const name of ['scan','connect','disconnect','forget','test'])
+  $(name).addEventListener('click',()=>action(name));
+async function start(){
+  try{
+    const res=await fetch('/api/config',{cache:'no-store'});
+    if(!res.ok)throw Error(await res.text());
+    const config=await res.json();
+    if(config.setup){location.replace('/network');return;}
+    token=config.token;
+    await refresh();
+    setInterval(refresh,1500);
+  }catch(e){$('status').textContent=e.message;}
+}
+start();
+</script>
+</body>
+</html>
