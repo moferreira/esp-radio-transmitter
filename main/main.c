@@ -18,6 +18,7 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "lwip/inet.h"
+#include "lwip/ip4_addr.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "cJSON.h"
@@ -155,7 +156,8 @@ static esp_err_t page_handler(httpd_req_t *req)
 static void add_ip(cJSON *root, const char *key, uint32_t addr)
 {
     char text[16] = "";
-    if (addr) inet_ntop(AF_INET, &addr, text, sizeof(text));
+    ip4_addr_t ip = { .addr = addr };
+    if (addr) ip4addr_ntoa_r(&ip, text, sizeof(text));
     cJSON_AddStringToObject(root, key, text);
 }
 
@@ -222,7 +224,10 @@ static const char *get_string(cJSON *root, const char *key)
 static bool parse_ip(cJSON *root, const char *key, uint32_t *out)
 {
     const char *value = get_string(root, key);
-    return value && inet_pton(AF_INET, value, out) == 1;
+    ip4_addr_t ip;
+    if (!value || !ip4addr_aton(value, &ip)) return false;
+    *out = ip.addr;
+    return true;
 }
 
 static bool valid_static(const network_config_t *n)
