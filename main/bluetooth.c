@@ -17,6 +17,7 @@
 #include "nvs.h"
 #include "cJSON.h"
 #include "bluetooth.h"
+#include "stream.h"
 
 #define MAX_DEVICES 24
 #define NAME_SIZE 249
@@ -48,6 +49,9 @@ static media_state_t media;
 static int64_t retry_at, connect_at, test_end, media_deadline;
 static char message[128] = "Initializing Bluetooth";
 static atomic_bool test_tone;
+static atomic_bool stream_output;
+static bool media_test;
+static int64_t next_media_attempt;
 
 static bool has_peer(const peer_t *p)
 {
@@ -126,6 +130,7 @@ static esp_err_t disconnect_peer(void)
 {
     if (link != CONNECTED && link != CONNECTING) return ESP_ERR_INVALID_STATE;
     atomic_store(&test_tone, false);
+    atomic_store(&stream_output, false);
     esp_err_t err = esp_a2d_source_disconnect(target.mac);
     if (err == ESP_OK) {
         link = DISCONNECTING;
@@ -234,13 +239,15 @@ static void gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
     xSemaphoreGive(lock);
 }
 
-/* Internal SBC encoder requests signed 16-bit stereo PCM. Test tone is quiet
- * and temporary; a later phase will replace this with the network audio buffer. */
+/* Internal SBC encoder requests signed 16-bit stereo PCM. */
 static int32_t audio_callback(uint8_t *data, int32_t len)
 {
     if (!data || len <= 0) return 0;
     memset(data, 0, len);
-    if (!atomic_load(&test_tone)) return len;
+    if (!atomic_load(&test_tone)) {
+        if (atomic_load(&stream_output)) stream_read(data, len);
+        return len;
+    }
     static uint32_t phase;
     static const int16_t wave[32] = {
         0,312,612,889,1131,1330,1478,1569,1600,1569,1478,1330,1131,889,612,312,
@@ -284,6 +291,7 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
             } else set_message("Connected");
         } else if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             atomic_store(&test_tone, false);
+            atomic_store(&stream_output, false);
             media = MEDIA_IDLE;
             link = IDLE;
             retry_at = esp_timer_get_time() + RETRY_US;
@@ -300,21 +308,28 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
                 media_deadline = esp_timer_get_time() + RETRY_US;
             } else {
                 media = MEDIA_IDLE;
+                next_media_attempt = esp_timer_get_time() + 2000000;
                 set_message("Audio source is not ready; try again");
             }
         } else if (p->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START && media == MEDIA_STARTING) {
             if (ok) {
-                test_end = esp_timer_get_time() + TEST_US;
                 media = MEDIA_PLAYING;
-                atomic_store(&test_tone, true);
-                set_message("Playing test tone");
+                if (media_test) {
+                    test_end = esp_timer_get_time() + TEST_US;
+                    atomic_store(&test_tone, true);
+                    set_message("Playing test tone");
+                } else {
+                    atomic_store(&stream_output, true);
+                    set_message("Playing network audio");
+                }
             } else {
                 media = MEDIA_IDLE;
+                next_media_attempt = esp_timer_get_time() + 2000000;
                 set_message("Audio start failed");
             }
         } else if (p->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_SUSPEND && media == MEDIA_STOPPING) {
             media = MEDIA_IDLE;
-            set_message(ok ? "Test finished" : "Test muted; audio suspend failed");
+            set_message(ok ? "Audio stopped" : "Audio muted; suspend failed");
         }
         break;
     }
@@ -322,6 +337,20 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
         break;
     }
     xSemaphoreGive(lock);
+}
+
+/* Caller holds lock. */
+static esp_err_t start_media(bool test)
+{
+    media_test = test;
+    media = MEDIA_CHECK;
+    media_deadline = esp_timer_get_time() + RETRY_US;
+    esp_err_t err = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+    if (err != ESP_OK) {
+        media = MEDIA_IDLE;
+        next_media_attempt = esp_timer_get_time() + 2000000;
+    } else set_message(test ? "Starting test audio" : "Starting network audio");
+    return err;
 }
 
 static void bluetooth_task(void *arg)
@@ -336,19 +365,25 @@ static void bluetooth_task(void *arg)
             disconnect_peer();
             connect_at = now + CONNECT_US;
         }
-        if (media == MEDIA_PLAYING && now >= test_end) {
+        if (link == CONNECTED && media == MEDIA_IDLE && now >= next_media_attempt &&
+            stream_buffer_ready()) start_media(false);
+        if (media == MEDIA_PLAYING &&
+            (media_test ? now >= test_end : !stream_active())) {
             atomic_store(&test_tone, false);
+            atomic_store(&stream_output, false);
             if (esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND) == ESP_OK) {
                 media = MEDIA_STOPPING;
                 media_deadline = now + RETRY_US;
             } else {
                 media = MEDIA_IDLE;
-                set_message("Test muted; audio suspend failed");
+                set_message("Audio muted; suspend failed");
             }
         } else if ((media == MEDIA_CHECK || media == MEDIA_STARTING || media == MEDIA_STOPPING) &&
                    now >= media_deadline) {
             atomic_store(&test_tone, false);
+            atomic_store(&stream_output, false);
             media = MEDIA_IDLE;
+            next_media_attempt = now + 2000000;
             set_message("Audio command timed out");
         }
         xSemaphoreGive(lock);
@@ -410,7 +445,9 @@ esp_err_t bluetooth_status_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "scanning", scanning);
     cJSON_AddBoolToObject(root, "forgetting", forget_pending);
     cJSON_AddBoolToObject(root, "auto_connect", auto_connect);
-    cJSON_AddBoolToObject(root, "testing", media != MEDIA_IDLE);
+    cJSON_AddBoolToObject(root, "testing", media_test && media != MEDIA_IDLE);
+    cJSON_AddBoolToObject(root, "playing", !media_test && media == MEDIA_PLAYING);
+    cJSON_AddBoolToObject(root, "media_busy", media != MEDIA_IDLE);
     const char *states[] = {"disconnected", "connecting", "connected", "disconnecting"};
     cJSON_AddStringToObject(root, "state", states[link]);
     cJSON_AddStringToObject(root, "message", message);
@@ -425,6 +462,7 @@ esp_err_t bluetooth_status_handler(httpd_req_t *req)
     }
     xSemaphoreGive(lock);
     cJSON_AddItemToObject(root, "devices", list);
+    stream_add_status(root);
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!body) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
@@ -497,13 +535,9 @@ static esp_err_t do_action(const char *action, const char *mac)
         return ESP_OK;
     }
     if (!strcmp(action, "test")) {
-        if (link != CONNECTED || media != MEDIA_IDLE) return ESP_ERR_INVALID_STATE;
-        media = MEDIA_CHECK;
-        media_deadline = esp_timer_get_time() + RETRY_US;
-        esp_err_t err = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
-        if (err != ESP_OK) media = MEDIA_IDLE;
-        else set_message("Starting test audio");
-        return err;
+        if (link != CONNECTED || media != MEDIA_IDLE || stream_active())
+            return ESP_ERR_INVALID_STATE;
+        return start_media(true);
     }
     return ESP_ERR_INVALID_ARG;
 }

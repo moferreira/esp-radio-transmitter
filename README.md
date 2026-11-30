@@ -2,9 +2,9 @@
 
 An ESP32 Wi-Fi to Bluetooth Classic A2DP audio bridge for audio streams from a local server such as VLC.
 
-## Phase 2 - network provisioning and Bluetooth
+## Phase 3 - RTP audio bridge
 
-This version implements Wi-Fi provisioning, Bluetooth Classic pairing and a short local A2DP test tone. Network audio streaming is not implemented yet.
+This version implements Wi-Fi provisioning, Bluetooth Classic pairing, RTP/UDP L16 reception and a local A2DP test tone.
 
 - Original dual-core ESP32, 4 MB flash, 240 MHz, ESP-IDF 5.5.x.
 - Native C, no Arduino, no external libraries, no PSRAM dependency.
@@ -37,18 +37,18 @@ Do not erase flash for ordinary firmware updates; that would erase saved setting
 3. Open `http://192.168.4.1/` in a browser.
 4. Scan or enter the Wi-Fi SSID and password. Choose DHCP or Static and enter IPv4 address, mask, gateway and DNS if static.
 5. Select **Save & Reboot**. Connect your computer back to the regular network.
-6. Find the ESP's IP in the serial monitor or DHCP lease table. Open it for Bluetooth Settings or visit /network to change network settings. Re-enter the Wi-Fi password when saving.
+6. Find the ESP's IP in the serial monitor or DHCP lease table. Open it for Bluetooth Settings and Stream Status. To change network settings, use Set Factory Defaults and configure the open setup AP again.
 
 If the saved network is unavailable, the ESP returns to setup mode. Setup mode remains active until configuration is saved or the device is restarted.
 
-HTTP is deliberately unencrypted and the LAN settings page is not authenticated. Use a trusted local network only; never expose port 80 to the Internet. The setup AP is open, without a password; anyone within range can access it, change settings, or observe unencrypted provisioning traffic, including the Wi-Fi password entered during setup. Wi-Fi credentials are stored in unencrypted NVS on the device. A physical flash erase resets the network configuration.
+HTTP is deliberately unencrypted and the LAN settings page is not authenticated. Use a trusted local network only; never expose port 80 to the Internet. The setup AP is open, without a password; anyone within range can access it, change settings, or observe unencrypted provisioning traffic, including the Wi-Fi password entered during setup. Wi-Fi credentials are stored in unencrypted NVS on the device. Set Factory Defaults erases the entire default NVS partition, including local Bluetooth bonds and Wi-Fi settings, on the next boot. It preserves the firmware. A speaker may still remember its old bond; use its pairing mode again.
 
 ## Bluetooth pairing
 
 1. Open the ESP's IP address in a browser and put the speaker into pairing mode.
 2. Select **Scan devices**, wait for the scan to finish, select the device, and choose **Connect**.
 3. The last successful A2DP connection is saved in NVS and reconnected automatically at boot or after an unexpected disconnect. **Disconnect** pauses reconnection until Connect or reboot; **Forget device** removes the saved association and requests removal of the local Bluetooth bond. To switch speakers, disconnect first and scan again.
-4. **Test Audio** plays a quiet tone for five seconds. Keep the speaker volume low. The test uses the internal SBC codec and does not receive network audio.
+4. **Test Audio** plays a quiet tone for five seconds. Keep the speaker volume low. The test uses the internal SBC codec and is available when no RTP stream is active.
 
 The scan lists discoverable Classic Bluetooth devices, which may include devices without A2DP. Pairing uses Just Works or legacy PIN 0000; arbitrary PIN entry is not implemented. Bluetooth starts after Wi-Fi is connected. Network provisioning is unchanged.
 
@@ -63,6 +63,40 @@ idf.py build
 idf.py -p /dev/ttyUSB0 flash monitor
 ```
 
-## Planned phases
-- RTP/UDP PCM audio receiver and buffer, with VLC as the source.
-- Long-running coexistence and audio stability tests.
+## Send audio from VLC on Ubuntu
+
+The ESP32 listens for unicast RTP/UDP on port 5004. Use signed 16-bit big-endian stereo PCM (RTP L16 static payload type 10), 44100 Hz. Do not select MPEG-TS encapsulation. The ESP32 converts samples to little-endian PCM for the Bluetooth SBC encoder.
+
+Replace the destination address and file name with your own:
+
+```sh
+cvlc --no-video "/path/to/music.mp3" \
+  --sout '#transcode{acodec=s16b,samplerate=44100,channels=2}:rtp{dst=192.168.1.104,port=5004}' \
+  vlc://quit
+```
+
+For an independent sender test (FFmpeg, if installed):
+
+```sh
+ffmpeg -re -i "/path/to/music.mp3" -vn -ac 2 -ar 44100 -c:a pcm_s16be -f rtp -payload_type 10 rtp://192.168.1.104:5004
+```
+
+The source can also be a radio URL. Keep the speaker paired and connected. The receiver automatically starts A2DP when enough audio has arrived and suspends media after two seconds without valid RTP from the active source. Only one sender (IP, UDP source port and SSRC) is accepted at a time. Stop it and wait two seconds before switching senders.
+
+A RAM buffer targets about 200 ms prefill when memory permits (smaller buffers on low-memory hardware). The status page displays received and missing packets, discarded late packets, overflow frames, underruns and simple clock corrections. Short timestamp gaps are concealed with silence. Reordered packets are discarded rather than reordered. The initial implementation uses small frame drops/repetitions for clock drift, not a resampler. RTP has no authentication; use a trusted LAN.
+
+## Update from phase 2
+
+```sh
+git pull
+idf.py build
+idf.py -p /dev/ttyUSB0 flash monitor
+```
+
+Do not erase flash. The existing network and Bluetooth configuration are preserved unless you select Set Factory Defaults.
+
+## Planned validation
+
+- VLC interoperability and packet format.
+- Long-running Wi-Fi/Bluetooth coexistence, memory use and audio stability.
+

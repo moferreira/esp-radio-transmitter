@@ -23,6 +23,7 @@
 #include "nvs_flash.h"
 #include "cJSON.h"
 #include "bluetooth.h"
+#include "stream.h"
 
 #define SETUP_SSID "ESP-Radio-Setup"
 #define CONNECT_TIMEOUT_US (30LL * 1000000)
@@ -158,7 +159,7 @@ static esp_err_t page_handler(httpd_req_t *req)
 
 static esp_err_t home_handler(httpd_req_t *req)
 {
-    if (setup_mode || !bluetooth_available) return page_handler(req);
+    if (setup_mode) return page_handler(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, (const char *)bluetooth_html_start);
@@ -206,6 +207,7 @@ static esp_err_t config_handler(httpd_req_t *req)
 
 static esp_err_t scan_handler(httpd_req_t *req)
 {
+    if (!setup_mode) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Network setup requires factory reset");
     wifi_scan_config_t scan = {0};
     esp_err_t err = esp_wifi_scan_start(&scan, true);
     if (err != ESP_OK)
@@ -301,6 +303,7 @@ static const char *parse_config(cJSON *root, network_config_t *next)
 
 static esp_err_t save_handler(httpd_req_t *req)
 {
+    if (!setup_mode) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Network setup requires factory reset");
     char body[1024];
     if (req->content_len == 0 || req->content_len >= sizeof(body))
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid request size");
@@ -333,6 +336,58 @@ static esp_err_t save_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* A reset marker is committed first. NVS is erased on the next boot, before
+ * Wi-Fi or Bluetooth can open their own NVS handles or write bond data. */
+static esp_err_t factory_handler(httpd_req_t *req)
+{
+    char body[64];
+    if (!req->content_len || req->content_len >= sizeof(body))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid reset request");
+    size_t received = 0;
+    while (received < req->content_len) {
+        int n = httpd_req_recv(req, body + received, req->content_len - received);
+        if (n <= 0) return ESP_FAIL;
+        received += n;
+    }
+    body[received] = 0;
+    if (strcmp(body, token))
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Invalid configuration token");
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open("factory_reset", NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, "pending", 1);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot schedule factory reset");
+    httpd_resp_sendstr(req, "Factory reset scheduled. Rebooting into ESP-Radio-Setup...");
+    vTaskDelay(pdMS_TO_TICKS(1200));
+    esp_restart();
+    return ESP_OK;
+}
+
+static void reset_if_requested(void)
+{
+    nvs_handle_t nvs;
+    uint8_t pending = 0;
+    if (nvs_open("factory_reset", NVS_READONLY, &nvs) == ESP_OK) {
+        nvs_get_u8(nvs, "pending", &pending);
+        nvs_close(nvs);
+    }
+    if (pending) {
+        ESP_LOGI(TAG, "Factory reset: erasing NVS (firmware preserved)");
+        ESP_ERROR_CHECK(nvs_flash_deinit());
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_ERROR_CHECK(nvs_flash_init());
+    }
+}
+
+static esp_err_t network_page_handler(httpd_req_t *req)
+{
+    return setup_mode ? page_handler(req) : home_handler(req);
+}
+
 static void start_web(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -341,7 +396,8 @@ static void start_web(void)
     ESP_ERROR_CHECK(httpd_start(&server, &config));
     const httpd_uri_t routes[] = {
         { .uri = "/", .method = HTTP_GET, .handler = home_handler },
-        { .uri = "/network", .method = HTTP_GET, .handler = page_handler },
+        { .uri = "/network", .method = HTTP_GET, .handler = network_page_handler },
+        { .uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_handler },
         { .uri = "/api/bluetooth", .method = HTTP_GET, .handler = bt_get_handler },
         { .uri = "/api/bluetooth", .method = HTTP_POST, .handler = bt_post_handler },
         { .uri = "/api/config", .method = HTTP_GET, .handler = config_handler },
@@ -354,6 +410,7 @@ static void start_web(void)
 
 static void start_setup(void)
 {
+    stream_disable();
     if (server) {
         ESP_ERROR_CHECK(httpd_stop(server));
         server = NULL;
@@ -377,6 +434,7 @@ static void start_setup(void)
 void app_main(void)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
+    reset_if_requested();
     bool configured = load_config();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -409,9 +467,15 @@ void app_main(void)
         return;
     }
     ESP_LOGI(TAG, "Network ready; HTTP server on port 80");
+    esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (ps_err != ESP_OK) ESP_LOGW(TAG, "Wi-Fi power save: %s", esp_err_to_name(ps_err));
     esp_err_t bt_err = bluetooth_init();
     bluetooth_available = bt_err == ESP_OK;
     if (!bluetooth_available) ESP_LOGE(TAG, "Bluetooth initialization failed: %s", esp_err_to_name(bt_err));
+    else {
+        esp_err_t rx_err = stream_init();
+        if (rx_err != ESP_OK) ESP_LOGE(TAG, "Stream initialization failed: %s", esp_err_to_name(rx_err));
+    }
     start_web();
 
     /* Recover after a later network loss, using the same 30-second budget. */
