@@ -32,16 +32,16 @@ Do not erase flash for ordinary firmware updates; that would erase saved setting
 
 ## Configure
 
-1. On a clean boot, check the serial monitor for the setup password.
-2. Connect to the WPA2 access point `ESP-Radio-Setup`.
+1. On a clean boot, connect to the open access point `ESP-Radio-Setup` (no password).
+2. Stay connected even if your device reports no Internet access.
 3. Open `http://192.168.4.1/` in a browser.
 4. Scan or enter the Wi-Fi SSID and password. Choose DHCP or Static and enter IPv4 address, mask, gateway and DNS if static.
 5. Select **Save & Reboot**. Connect your computer back to the regular network.
 6. Find the ESP's IP in the serial monitor or DHCP lease table, and open it to change network settings. Re-enter the Wi-Fi password when saving.
 
-If the saved network is unavailable, the ESP returns to setup mode. Its setup password is regenerated and printed on the serial console. Setup mode remains active until configuration is saved or the device is restarted.
+If the saved network is unavailable, the ESP returns to setup mode. Setup mode remains active until configuration is saved or the device is restarted.
 
-HTTP is deliberately unencrypted and the LAN settings page is not authenticated. Use a trusted local network only; never expose port 80 to the Internet. The setup AP uses a random WPA2 password. Wi-Fi credentials are stored in unencrypted NVS on the device. A physical flash erase resets the network configuration.
+HTTP is deliberately unencrypted and the LAN settings page is not authenticated. Use a trusted local network only; never expose port 80 to the Internet. The setup AP is open, without a password; anyone within range can access it, change settings, or observe unencrypted provisioning traffic, including the Wi-Fi password entered during setup. Wi-Fi credentials are stored in unencrypted NVS on the device. A physical flash erase resets the network configuration.
 
 ## Planned phases
 

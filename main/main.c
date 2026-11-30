@@ -325,9 +325,6 @@ static void start_web(void)
 
 static void start_setup(void)
 {
-    /* Wi-Fi is running here, so the hardware RNG has RF entropy. */
-    char password[17];
-    random_hex(password, 2);
     if (server) {
         ESP_ERROR_CHECK(httpd_stop(server));
         server = NULL;
@@ -338,14 +335,12 @@ static void start_setup(void)
     wifi_config_t setup = {0};
     strcpy((char *)setup.ap.ssid, SETUP_SSID);
     setup.ap.ssid_len = strlen(SETUP_SSID);
-    strcpy((char *)setup.ap.password, password);
     setup.ap.channel = 1;
-    setup.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    setup.ap.authmode = WIFI_AUTH_OPEN;
     setup.ap.max_connection = 2;
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &setup));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_LOGI(TAG, "Setup AP: %s", SETUP_SSID);
-    ESP_LOGI(TAG, "Setup password: %s", password);
     ESP_LOGI(TAG, "Setup URL: http://192.168.4.1/");
     start_web();
 }
