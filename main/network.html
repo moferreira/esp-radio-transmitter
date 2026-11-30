@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP Radio Transmitter</title>
+<style>
+body{font:16px system-ui,sans-serif;max-width:480px;margin:32px auto;padding:0 16px;color:#20242a}
+label{display:block;margin:14px 0 5px}
+input,select,button{box-sizing:border-box;font:inherit;width:100%;padding:10px;border:1px solid #aaa;border-radius:4px}
+button{margin-top:12px;background:#215b95;color:white;border:0;cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+fieldset{border:0;padding:0;margin:0;min-width:0}
+[hidden]{display:none!important}
+small{display:block;color:#555;margin-top:8px}
+#status{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<h1>ESP Radio Transmitter</h1>
+<h2>Network Settings</h2>
+<p id="network">Loading...</p>
+<form id="settings">
+<label for="ssid">Wi-Fi SSID</label>
+<input id="ssid" required maxlength="32" autocomplete="off">
+<button type="button" id="scan" disabled>Scan Wi-Fi networks</button>
+<label for="networks">Available networks</label>
+<select id="networks" disabled><option value="">Select a network</option></select>
+<label for="password">Wi-Fi password</label>
+<input id="password" type="password" maxlength="64" autocomplete="new-password">
+<small>Re-enter the Wi-Fi password when saving. Leave blank only for an open network.</small>
+<label for="mode">IP assignment</label>
+<select id="mode"><option value="dhcp">DHCP</option><option value="static">Static</option></select>
+<fieldset id="staticFields" hidden disabled>
+<label for="ip">IP address</label><input id="ip" placeholder="192.168.1.100" required>
+<label for="mask">Subnet mask</label><input id="mask" placeholder="255.255.255.0" required>
+<label for="gateway">Gateway</label><input id="gateway" placeholder="192.168.1.1" required>
+<label for="dns">DNS server</label><input id="dns" placeholder="192.168.1.1" required>
+</fieldset>
+<button id="save" type="submit" disabled>Save &amp; Reboot</button>
+</form>
+<p id="status" role="status"></p>
+<script>
+const $ = id => document.getElementById(id);
+let token = '';
+function updateMode(){
+  const fixed = $('mode').value === 'static';
+  $('staticFields').hidden = !fixed;
+  $('staticFields').disabled = !fixed;
+}
+$('mode').addEventListener('change', updateMode);
+$('networks').addEventListener('change', () => {
+  if ($('networks').value) $('ssid').value = $('networks').value;
+});
+async function load(){
+  try {
+    const res = await fetch('/api/config', {cache:'no-store'});
+    if (!res.ok) throw Error(await res.text());
+    const c = await res.json();
+    token = c.token;
+    $('network').textContent = (c.setup ? 'Setup mode' : 'Connected to ' + c.ssid) + ' | IP: ' + c.current_ip;
+    for (const key of ['ssid','ip','mask','gateway','dns']) $(''+key).value = c[key] || '';
+    $('mode').value = c.static ? 'static' : 'dhcp';
+    updateMode();
+    $('save').disabled = false;
+    $('scan').disabled = false;
+  } catch(e) { $('status').textContent = e.message; }
+}
+$('scan').addEventListener('click', async () => {
+  $('scan').disabled = true;
+  $('save').disabled = true;
+  $('status').textContent = 'Scanning...';
+  try {
+    const res = await fetch('/api/scan', {cache:'no-store'});
+    if (!res.ok) throw Error(await res.text());
+    const list = await res.json();
+    $('networks').replaceChildren(new Option('Select a network',''));
+    const seen = new Set();
+    list.sort((a,b) => b.rssi-a.rssi).forEach(n => {
+      if (!seen.has(n.ssid)) {
+        $('networks').add(new Option(n.ssid+' ('+n.rssi+' dBm)', n.ssid));
+        seen.add(n.ssid);
+      }
+    });
+    $('networks').disabled = !seen.size;
+    $('status').textContent = seen.size ? 'Scan complete.' : 'No networks found. Enter the SSID manually.';
+  } catch(e) { $('status').textContent = e.message; }
+  finally { $('scan').disabled = false; $('save').disabled = false; }
+});
+$('settings').addEventListener('submit', async e => {
+  e.preventDefault();
+  $('save').disabled = true;
+  $('scan').disabled = true;
+  $('status').textContent = 'Saving...';
+  const data = {token, static:$('mode').value==='static'};
+  for (const key of ['ssid','password','ip','mask','gateway','dns']) data[key]=$(''+key).value;
+  try {
+    const res = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+    const message = await res.text();
+    if (!res.ok) throw Error(message);
+    $('status').textContent = message + ' Reconnect to your regular Wi-Fi network and open the new IP address (see serial monitor or router).';
+    $('password').value = '';
+  } catch(e) {
+    $('status').textContent = e.message + ' If the ESP restarted, check the serial monitor.';
+    $('save').disabled = false;
+    $('scan').disabled = false;
+  }
+});
+load();
+</script>
+</body>
+</html>
