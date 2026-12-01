@@ -40,7 +40,10 @@ Buffer: <strong id="buffer">—</strong></p>
 <progress id="level" max="100" value="0" style="width:100%"></progress>
 <small id="stats"></small>
 <h3>Diagnostics</h3>
-<p>Wi-Fi RSSI: <strong id="rssi">—</strong><br>
+<p>Wi-Fi SSID: <strong id="wifiSsid">—</strong><br>
+Wi-Fi BSSID: <strong id="wifiBssid">—</strong><br>
+Wi-Fi Channel: <strong id="wifiChannel">—</strong><br>
+Wi-Fi RSSI: <strong id="rssi">—</strong><br>
 Free RAM: <strong id="heapFree">—</strong><br>
 Minimum free RAM since boot: <strong id="heapMin">—</strong><br>
 Largest free RAM block: <strong id="heapLargest">—</strong><br>
@@ -99,6 +102,9 @@ async function refresh(){
       $('buffer').textContent=Math.round(r.buffer_percent)+'% ('+r.buffer_ms+' ms)';
       $('level').value=r.buffer_percent;
       const bytes=v=>Number.isFinite(v)?v+' B ('+(v/1024).toFixed(1)+' KiB)':'—';
+      $('wifiSsid').textContent=r.wifi_ssid||'—';
+      $('wifiBssid').textContent=r.wifi_bssid||'—';
+      $('wifiChannel').textContent=Number.isFinite(r.wifi_channel)?r.wifi_channel:'—';
       $('rssi').textContent=Number.isFinite(r.wifi_rssi)?r.wifi_rssi+' dBm':'—';
       $('heapFree').textContent=bytes(r.heap_free);
       $('heapMin').textContent=bytes(r.heap_min_free);

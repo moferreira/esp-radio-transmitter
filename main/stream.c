@@ -1,6 +1,7 @@
 /* RTP/UDP L16 stereo receiver; PCM ring buffer for the A2DP encoder. */
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -348,8 +349,22 @@ void stream_add_status(cJSON *root)
     cJSON_AddNumberToObject(s, "heap_largest_block", heap_caps_get_largest_free_block(caps));
 
     wifi_ap_record_t ap_info = {0};
-    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK)
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        char ssid[33] = {0};
+        memcpy(ssid, ap_info.ssid, sizeof(ssid) - 1);
+        char bssid[18];
+        snprintf(bssid, sizeof(bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 (unsigned)ap_info.bssid[0], (unsigned)ap_info.bssid[1],
+                 (unsigned)ap_info.bssid[2], (unsigned)ap_info.bssid[3],
+                 (unsigned)ap_info.bssid[4], (unsigned)ap_info.bssid[5]);
+        cJSON_AddStringToObject(s, "wifi_ssid", ssid);
+        cJSON_AddStringToObject(s, "wifi_bssid", bssid);
+        cJSON_AddNumberToObject(s, "wifi_channel", ap_info.primary);
         cJSON_AddNumberToObject(s, "wifi_rssi", ap_info.rssi);
-    else
+    } else {
+        cJSON_AddNullToObject(s, "wifi_ssid");
+        cJSON_AddNullToObject(s, "wifi_bssid");
+        cJSON_AddNullToObject(s, "wifi_channel");
         cJSON_AddNullToObject(s, "wifi_rssi");
+    }
 }

@@ -456,6 +456,9 @@ void app_main(void)
         memcpy(station.sta.ssid, cfg.ssid, strlen(cfg.ssid));
         memcpy(station.sta.password, cfg.password, strlen(cfg.password));
         station.sta.threshold.authmode = cfg.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+        /* Compare all matching access points before selecting the strongest. */
+        station.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+        station.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &station));
     }
     ESP_ERROR_CHECK(esp_wifi_start());
