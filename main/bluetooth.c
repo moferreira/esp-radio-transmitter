@@ -40,6 +40,7 @@ typedef enum { IDLE, CONNECTING, CONNECTED, DISCONNECTING } link_state_t;
 typedef enum { MEDIA_IDLE, MEDIA_STARTING, MEDIA_PLAYING, MEDIA_STOPPING } media_state_t;
 
 static SemaphoreHandle_t lock;
+static TaskHandle_t bt_task_handle;
 /* Only the pairing screen needs the scan list. */
 static device_t *devices;
 static size_t device_count;
@@ -389,10 +390,9 @@ esp_err_t bluetooth_init(void)
     TRY(esp_a2d_source_init());
     TRY(esp_a2d_source_register_data_callback(audio_callback));
 #undef TRY
-    TaskHandle_t task = NULL;
-    if (xTaskCreate(bluetooth_task, "bluetooth", 4096, NULL, 5, &task) != pdPASS)
+    if (xTaskCreate(bluetooth_task, "bluetooth", 4096, NULL, 5, &bt_task_handle) != pdPASS)
         return ESP_ERR_NO_MEM;
-    stream_set_wakeup_task(task);
+    stream_set_wakeup_task(bt_task_handle);
     return ESP_OK;
 }
 
@@ -427,8 +427,9 @@ void bluetooth_debug_report(void)
     is_ready = ready;
     if (has_peer(&saved)) format_mac(saved.mac, mac);
     xSemaphoreGive(lock);
-    ESP_LOGI(TAG, "ready=%d connected=%d playing=%d peer=%s",
-             is_ready, connected, playing, mac);
+    ESP_LOGI(TAG, "ready=%d connected=%d playing=%d peer=%s BT task stack minimum free=%u B",
+             is_ready, connected, playing, mac,
+             bt_task_handle ? (unsigned)uxTaskGetStackHighWaterMark(bt_task_handle) : 0);
 }
 
 static cJSON *peer_json(const peer_t *p)

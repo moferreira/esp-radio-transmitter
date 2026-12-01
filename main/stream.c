@@ -75,7 +75,8 @@ static void expire_source(int64_t now)
 
 static void discard_bytes(size_t n)
 {
-    read_pos = (read_pos + n) % capacity;
+    read_pos += n;
+    if (read_pos >= capacity) read_pos -= capacity;
     used -= n;
 }
 
@@ -92,7 +93,8 @@ static void put_bytes(const uint8_t *data, size_t n)
     if (first > n) first = n;
     memcpy(ring + write_pos, data, first);
     memcpy(ring, data + first, n - first);
-    write_pos = (write_pos + n) % capacity;
+    write_pos += n;
+    if (write_pos >= capacity) write_pos -= capacity;
     used += n;
 }
 
@@ -209,6 +211,8 @@ static void receiver_task(void *arg)
             if (n > 0) {
                 /* A full receive buffer could indicate a truncated datagram. */
                 if (n < sizeof(packet)) receive_packet(packet, n, &from);
+                /* A valid packet already checked expiry under the ring lock. */
+                continue;
             } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
                        errno != EINTR) break;
             int64_t now = esp_timer_get_time();
@@ -235,9 +239,10 @@ esp_err_t stream_init(bool debug_mode)
     /* Try a larger ring after HTTP and BT initialization. The reserve is a
      * boot-time allocation guard, not a guarantee of later encoder memory. */
     const size_t sizes[] = {65536, 57344, 49152, 40960, 32768, 24576, 16384};
+    size_t reserve = 49152 + (debug_mode ? 4096 : 0);
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
-            sizes[i] + 49152) continue;
+            sizes[i] + reserve) continue;
         ring = heap_caps_malloc(sizes[i], MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (ring) { capacity = sizes[i]; break; }
     }

@@ -166,7 +166,7 @@ static esp_err_t home_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     if (pairing_mode) return httpd_resp_sendstr(req, (const char *)bluetooth_html_start);
-    /* Static control page. No scripts, polling, JSON, or status requests.
+    /* Static control page. No background scripts, polling, JSON, or status requests.
      * The per-boot CSRF token is written only while serving this GET. */
     static const char prefix[] =
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
@@ -488,7 +488,7 @@ static void start_web(void)
     config.max_open_sockets = configuring ? 3 : 2;
     config.lru_purge_enable = true;
     config.max_uri_handlers = configuring ? 6 : 2;
-    config.max_resp_headers = 4;
+    config.max_resp_headers = configuring ? 8 : 4;
     config.backlog_conn = 2;
     config.task_priority = configuring ? 5 : 3;
     esp_err_t err = httpd_start(&server, &config);
@@ -555,6 +555,7 @@ static void start_setup(void)
     ESP_LOGI(TAG, "Setup AP: %s", SETUP_SSID);
     ESP_LOGI(TAG, "Setup URL: http://192.168.4.1/");
     start_web();
+    if (!server) abort();
 }
 
 static void debug_task(void *arg)
@@ -615,6 +616,9 @@ void app_main(void)
     bluetooth_available = bt_err == ESP_OK;
     if (!bluetooth_available) ESP_LOGE(TAG, "Bluetooth initialization failed: %s", esp_err_to_name(bt_err));
     pairing_mode = !bluetooth_available || !bluetooth_has_saved_peer();
+    /* Setup is silent even if a stale debug preference was stored. */
+    esp_log_level_set("*", debug_mode && !pairing_mode ? ESP_LOG_INFO : ESP_LOG_NONE);
+    esp_log_set_level_master(debug_mode && !pairing_mode ? ESP_LOG_INFO : ESP_LOG_NONE);
     /* Allocate the small control server before choosing the PCM ring size. */
     start_web();
     if (server == NULL && pairing_mode) abort();
