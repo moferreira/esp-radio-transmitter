@@ -30,13 +30,14 @@
 static const char *TAG = "stream";
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t *ring;
-static size_t capacity, target_fill, read_pos, write_pos, used;
-static bool enabled, listening, active, primed;
+static size_t capacity, read_pos, write_pos, used;
+static TaskHandle_t wakeup_task;
+static bool enabled, listening, active, started, starving;
 static int64_t last_packet;
-static uint32_t source_ip, source_ssrc, next_timestamp;
+static uint32_t source_ip, source_ssrc;
 static uint16_t source_port, next_seq;
 static uint32_t packets, lost, late, overflow, underflow, corrections;
-static uint32_t clock_dropped, clock_repeated, prefill_overflow;
+static uint32_t clock_dropped, clock_repeated, startup_overflow, missing_frames;
 static int32_t average_q8, clock_ppm;
 static int64_t average_at, clock_credit;
 
@@ -51,7 +52,7 @@ static void reset_clock(void)
 static void clear_buffer(void)
 {
     read_pos = write_pos = used = 0;
-    primed = false;
+    started = starving = false;
     reset_clock();
 }
 
@@ -77,7 +78,7 @@ static void put_bytes(const uint8_t *data, size_t n)
         size_t drop = n - (capacity - used);
         discard_bytes(drop);
         overflow += drop / FRAME_BYTES;
-        if (!primed) prefill_overflow += drop / FRAME_BYTES;
+        if (!started) startup_overflow += drop / FRAME_BYTES;
     }
     size_t first = capacity - write_pos;
     if (first > n) first = n;
@@ -128,13 +129,14 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
     size_t bytes = n - off;
     if (!bytes || bytes % FRAME_BYTES) return;
     uint16_t seq = be16(p + 2);
-    uint32_t stamp = be32(p + 4), ssrc = be32(p + 8);
+    uint32_t ssrc = be32(p + 8);
     /* Convert network byte order to the ESP32's little-endian PCM. */
     for (size_t i = off; i < n; i += 2) {
         uint8_t t = p[i]; p[i] = p[i + 1]; p[i + 1] = t;
     }
 
     int64_t now = esp_timer_get_time();
+    bool first_packet = false;
     portENTER_CRITICAL(&mux);
     expire_source(now);
     if (!enabled) goto done;
@@ -144,37 +146,25 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
         source_port = from->sin_port;
         source_ssrc = ssrc;
         next_seq = seq;
-        next_timestamp = stamp;
+        first_packet = true;
         clear_buffer();
         packets = lost = late = overflow = underflow = corrections = 0;
-        clock_dropped = clock_repeated = prefill_overflow = 0;
+        clock_dropped = clock_repeated = startup_overflow = missing_frames = 0;
     } else if (source_ip != from->sin_addr.s_addr ||
                source_port != from->sin_port || source_ssrc != ssrc) goto done;
 
     int16_t seq_delta = (int16_t)(seq - next_seq);
     if (seq_delta < 0) { ++late; goto done; }
     lost += (uint16_t)seq_delta;
-    int32_t gap = (int32_t)(stamp - next_timestamp);
-    if (gap > 0 && gap <= 1764) {
-        /* Conceal short gaps (up to 40 ms) with silence. */
-        static const uint8_t silence[256] = {0};
-        size_t remaining = (size_t)gap * FRAME_BYTES;
-        while (remaining) {
-            size_t chunk = remaining < sizeof(silence) ? remaining : sizeof(silence);
-            put_bytes(silence, chunk);
-            remaining -= chunk;
-        }
-    } else if (gap < 0 || gap > 1764) {
-        /* A discontinuity must not grow the latency indefinitely. */
-        clear_buffer();
-    }
+    /* Experiment: ignore RTP timestamps, preserving all queued audio.
+     * Sequence numbers are still used for loss and duplicate/late detection. */
     put_bytes(p + off, bytes);
     next_seq = seq + 1;
-    next_timestamp = stamp + bytes / FRAME_BYTES;
     last_packet = now;
     ++packets;
 done:
     portEXIT_CRITICAL(&mux);
+    if (first_packet && wakeup_task) xTaskNotifyGive(wakeup_task);
 }
 
 static void receiver_task(void *arg)
@@ -243,22 +233,18 @@ esp_err_t stream_init(void)
         ESP_LOGE(TAG, "Not enough internal RAM for RTP buffer");
         return ESP_ERR_NO_MEM;
     }
-    target_fill = BYTES_PER_SEC * 70 / 1000; /* 70 ms */
-    if (target_fill > capacity * 3 / 4) target_fill = capacity * 3 / 4;
-    target_fill &= ~(size_t)(FRAME_BYTES - 1);
     enabled = true;
     /* Drain the UDP mailbox promptly when the Wi-Fi driver delivers bursts. */
     if (xTaskCreate(receiver_task, "rtp_rx", 5120, NULL, RTP_TASK_PRIORITY, NULL) != pdPASS) {
         free(ring);
         ring = NULL;
-        capacity = target_fill = 0;
+        capacity = 0;
         enabled = false;
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "RTP task priority: %d; UDP mailbox: %d",
              RTP_TASK_PRIORITY, CONFIG_LWIP_UDP_RECVMBOX_SIZE);
-    ESP_LOGI(TAG, "PCM buffer: %u bytes; prefill %u ms", (unsigned)capacity,
-             (unsigned)(target_fill * 1000 / BYTES_PER_SEC));
+    ESP_LOGI(TAG, "PCM buffer: %u bytes; no prefill", (unsigned)capacity);
     return ESP_OK;
 }
 
@@ -280,18 +266,14 @@ bool stream_active(void)
     return value;
 }
 
-bool stream_buffer_ready(void)
+void stream_set_wakeup_task(TaskHandle_t task)
 {
-    portENTER_CRITICAL(&mux);
-    expire_source(esp_timer_get_time());
-    bool value = enabled && active && used >= target_fill;
-    portEXIT_CRITICAL(&mux);
-    return value;
+    wakeup_task = task;
 }
 
 /* Estimate long-term buffer occupancy, not individual RTP packet arrivals.
  * The steady-state target is half the ring, leaving room for Wi-Fi bursts.
- * Prefill is 70 ms. Q8 smoothing uses about 0.6-1 s of history.
+ * No prefill gate. Q8 smoothing uses about 0.6-1 s of history.
  * A fractional frame budget bounds corrections by PCM frames, rather than
  * by the number or size of Bluetooth encoder callbacks. */
 static void update_clock(int64_t now, size_t n)
@@ -325,20 +307,27 @@ size_t stream_read(uint8_t *dst, size_t len)
     portENTER_CRITICAL(&mux);
     expire_source(now);
     if (!enabled || !active) goto silence;
-    if (!primed) {
-        if (used < target_fill || used < n) goto silence;
-        primed = true;
-        average_q8 = (int32_t)((used - n / 2) * 256);
+    if (!started) {
+        started = true;
+        size_t initial = used > n / 2 ? used - n / 2 : 0;
+        average_q8 = (int32_t)(initial * 256);
         average_at = now;
         clock_credit = 0;
         clock_ppm = 0;
     }
     if (used < n) {
-        ++underflow;
-        primed = false;
-        reset_clock();
-        goto silence;
+        /* Use every available complete frame; only the missing tail is silent.
+         * Resume immediately on the next callback, without rebuffering. */
+        size_t available = used;
+        if (!starving) ++underflow;
+        starving = true;
+        missing_frames += (n - available) / FRAME_BYTES;
+        if (available) take_bytes(dst, available);
+        clock_credit = 0;
+        portEXIT_CRITICAL(&mux);
+        return available;
     }
+    starving = false;
     update_clock(now, n);
     if (clock_credit >= CLOCK_CREDIT_UNIT && used >= n + FRAME_BYTES) {
         discard_bytes(FRAME_BYTES);
@@ -370,20 +359,20 @@ void stream_add_status(cJSON *root)
 {
     bool a, l, en;
     uint32_t ip, received, missed, reordered, dropped, underruns, adjusted;
-    size_t fill, cap, target;
-    uint32_t clock_drop, clock_repeat, prefill_drop, average;
+    size_t fill, cap;
+    uint32_t clock_drop, clock_repeat, startup_drop, average, missing;
     int32_t ppm;
-    bool is_primed;
+    bool is_started;
     portENTER_CRITICAL(&mux);
     expire_source(esp_timer_get_time());
     a = active; l = listening; en = enabled; ip = source_ip;
-    fill = used; cap = capacity; target = target_fill;
+    fill = used; cap = capacity;
     received = packets; missed = lost; reordered = late;
     dropped = overflow; underruns = underflow; adjusted = corrections;
     clock_drop = clock_dropped; clock_repeat = clock_repeated;
-    prefill_drop = prefill_overflow;
+    startup_drop = startup_overflow; missing = missing_frames;
     average = (uint32_t)(average_q8 / 256);
-    ppm = clock_ppm; is_primed = primed;
+    ppm = clock_ppm; is_started = started;
     portEXIT_CRITICAL(&mux);
 
     cJSON *s = cJSON_AddObjectToObject(root, "stream");
@@ -398,7 +387,7 @@ void stream_add_status(cJSON *root)
     cJSON_AddNumberToObject(s, "buffer_percent", cap ? 100.0 * fill / cap : 0);
     cJSON_AddNumberToObject(s, "buffer_ms", fill * 1000 / BYTES_PER_SEC);
     cJSON_AddNumberToObject(s, "buffer_bytes", cap);
-    cJSON_AddNumberToObject(s, "prefill_ms", target * 1000 / BYTES_PER_SEC);
+    cJSON_AddNumberToObject(s, "prefill_ms", 0);
     cJSON_AddNumberToObject(s, "packets", received);
     cJSON_AddNumberToObject(s, "lost", missed);
     cJSON_AddNumberToObject(s, "late", reordered);
@@ -407,10 +396,11 @@ void stream_add_status(cJSON *root)
     cJSON_AddNumberToObject(s, "clock_corrections", adjusted);
     cJSON_AddNumberToObject(s, "clock_dropped", clock_drop);
     cJSON_AddNumberToObject(s, "clock_repeated", clock_repeat);
-    cJSON_AddNumberToObject(s, "prefill_overflow_frames", prefill_drop);
+    cJSON_AddNumberToObject(s, "startup_overflow_frames", startup_drop);
+    cJSON_AddNumberToObject(s, "missing_frames", missing);
     cJSON_AddNumberToObject(s, "clock_ppm", ppm);
     cJSON_AddNumberToObject(s, "clock_target_ms", cap * 500 / BYTES_PER_SEC);
-    if (is_primed)
+    if (is_started)
         cJSON_AddNumberToObject(s, "average_buffer_ms", average * 1000 / BYTES_PER_SEC);
     else
         cJSON_AddNullToObject(s, "average_buffer_ms");

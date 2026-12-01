@@ -343,9 +343,11 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
 static esp_err_t start_media(bool test)
 {
     media_test = test;
-    media = MEDIA_CHECK;
+    /* Network experiment: request START directly, with no readiness query.
+     * The manual test tone retains its original handshake. */
+    media = test ? MEDIA_CHECK : MEDIA_STARTING;
     media_deadline = esp_timer_get_time() + RETRY_US;
-    esp_err_t err = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+    esp_err_t err = esp_a2d_media_ctrl(test ? ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY : ESP_A2D_MEDIA_CTRL_START);
     if (err != ESP_OK) {
         media = MEDIA_IDLE;
         next_media_attempt = esp_timer_get_time() + 2000000;
@@ -356,7 +358,9 @@ static esp_err_t start_media(bool test)
 static void bluetooth_task(void *arg)
 {
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(250));
+        /* Wake immediately on the first RTP packet; retain the timeout only
+         * for reconnect, retries and idle-stream housekeeping. */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
         xSemaphoreTake(lock, portMAX_DELAY);
         int64_t now = esp_timer_get_time();
         if (ready && !scanning && !forget_pending && auto_connect && link == IDLE &&
@@ -366,7 +370,7 @@ static void bluetooth_task(void *arg)
             connect_at = now + CONNECT_US;
         }
         if (link == CONNECTED && media == MEDIA_IDLE && now >= next_media_attempt &&
-            stream_buffer_ready()) start_media(false);
+            stream_active()) start_media(false);
         if (media == MEDIA_PLAYING &&
             (media_test ? now >= test_end : !stream_active())) {
             atomic_store(&test_tone, false);
@@ -414,8 +418,10 @@ esp_err_t bluetooth_init(void)
     TRY(esp_a2d_source_init());
     TRY(esp_a2d_source_register_data_callback(audio_callback));
 #undef TRY
-    if (xTaskCreate(bluetooth_task, "bluetooth", 4096, NULL, 5, NULL) != pdPASS)
+    TaskHandle_t task = NULL;
+    if (xTaskCreate(bluetooth_task, "bluetooth", 4096, NULL, 5, &task) != pdPASS)
         return ESP_ERR_NO_MEM;
+    stream_set_wakeup_task(task);
     return ESP_OK;
 }
 

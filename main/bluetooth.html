@@ -51,7 +51,7 @@ Free RAM: <strong id="heapFree">—</strong><br>
 Minimum free RAM since boot: <strong id="heapMin">—</strong><br>
 Largest free RAM block: <strong id="heapLargest">—</strong><br>
 PCM buffer capacity: <strong id="capacity">—</strong><br>
-Prefill target: <strong id="prefill">—</strong></p>
+Prefill: <strong id="prefill">—</strong></p>
 <hr>
 <button id="factory" style="background:#a22d2d" disabled>Set Factory Defaults</button>
 <small>Erases Wi-Fi settings and Bluetooth pairing, then reboots into setup mode.</small>
@@ -116,14 +116,15 @@ async function refresh(){
       $('heapMin').textContent=bytes(r.heap_min_free);
       $('heapLargest').textContent=bytes(r.heap_largest_block);
       $('capacity').textContent=bytes(r.buffer_bytes);
-      $('prefill').textContent=Number.isFinite(r.prefill_ms)?r.prefill_ms+' ms':'—';
+      $('prefill').textContent=r.prefill_ms===0?'Disabled':Number.isFinite(r.prefill_ms)?r.prefill_ms+' ms':'—';
       $('stats').textContent='Packets: '+r.packets+' | Lost: '+r.lost+' | Late: '+r.late+
         ' | Underruns: '+r.underruns+' | Dropped frames: '+r.overflow_frames+
         ' | Clock corrections: '+r.clock_corrections;
       $('clockStats').textContent='Average buffer: '+(r.average_buffer_ms==null?'—':r.average_buffer_ms+' ms')+
         ' | Target: '+r.clock_target_ms+' ms | Clock adjustment: '+r.clock_ppm+' ppm'+
         ' | Clock drops: '+r.clock_dropped+' | Repeats: '+r.clock_repeated+
-        ' | Overflow during prefill: '+r.prefill_overflow_frames;
+        ' | Startup overflow: '+r.startup_overflow_frames+
+        ' | Missing audio frames: '+r.missing_frames;
     }
   }catch(e){state=null;$('status').textContent=e.message;}
   finally{loading=false;controls();}
