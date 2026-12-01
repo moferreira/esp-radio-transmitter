@@ -39,6 +39,7 @@ Source IP: <strong id="source">—</strong><br>
 Buffer: <strong id="buffer">—</strong></p>
 <progress id="level" max="100" value="0" style="width:100%"></progress>
 <small id="stats"></small>
+<small id="clockStats"></small>
 <h3>Diagnostics</h3>
 <p>Wi-Fi SSID: <strong id="wifiSsid">—</strong><br>
 Wi-Fi BSSID: <strong id="wifiBssid">—</strong><br>
@@ -114,6 +115,10 @@ async function refresh(){
       $('stats').textContent='Packets: '+r.packets+' | Lost: '+r.lost+' | Late: '+r.late+
         ' | Underruns: '+r.underruns+' | Dropped frames: '+r.overflow_frames+
         ' | Clock corrections: '+r.clock_corrections;
+      $('clockStats').textContent='Average buffer: '+(r.average_buffer_ms==null?'—':r.average_buffer_ms+' ms')+
+        ' | Target: '+r.clock_target_ms+' ms | Clock adjustment: '+r.clock_ppm+' ppm'+
+        ' | Clock drops: '+r.clock_dropped+' | Repeats: '+r.clock_repeated+
+        ' | Overflow during prefill: '+r.prefill_overflow_frames;
     }
   }catch(e){state=null;$('status').textContent=e.message;}
   finally{loading=false;controls();}
@@ -150,7 +155,7 @@ async function start(){
     if(config.setup){location.replace('/network');return;}
     token=config.token;
     await refresh();
-    setInterval(refresh,1500);
+    setInterval(refresh,5000);
   }catch(e){$('status').textContent=e.message;}
 }
 start();

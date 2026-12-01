@@ -23,6 +23,9 @@
 #define MAX_PACKET 2048
 #define RTP_TASK_PRIORITY 16
 #define PAYLOAD_L16_STEREO 10
+#define CLOCK_SAMPLE_US 20000LL
+#define CLOCK_MAX_PPM 2500
+#define CLOCK_CREDIT_UNIT 1000000LL
 
 static const char *TAG = "stream";
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
@@ -33,13 +36,23 @@ static int64_t last_packet;
 static uint32_t source_ip, source_ssrc, next_timestamp;
 static uint16_t source_port, next_seq;
 static uint32_t packets, lost, late, overflow, underflow, corrections;
+static uint32_t clock_dropped, clock_repeated, prefill_overflow;
+static int32_t average_q8, clock_ppm;
+static int64_t average_at, clock_credit;
 
 /* All buffer and source state is protected by mux. No allocation, network
  * calls, logging or blocking operations are performed inside the lock. */
+static void reset_clock(void)
+{
+    average_q8 = clock_ppm = 0;
+    average_at = clock_credit = 0;
+}
+
 static void clear_buffer(void)
 {
     read_pos = write_pos = used = 0;
     primed = false;
+    reset_clock();
 }
 
 static void expire_source(int64_t now)
@@ -64,6 +77,7 @@ static void put_bytes(const uint8_t *data, size_t n)
         size_t drop = n - (capacity - used);
         discard_bytes(drop);
         overflow += drop / FRAME_BYTES;
+        if (!primed) prefill_overflow += drop / FRAME_BYTES;
     }
     size_t first = capacity - write_pos;
     if (first > n) first = n;
@@ -133,6 +147,7 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
         next_timestamp = stamp;
         clear_buffer();
         packets = lost = late = overflow = underflow = corrections = 0;
+        clock_dropped = clock_repeated = prefill_overflow = 0;
     } else if (source_ip != from->sin_addr.s_addr ||
                source_port != from->sin_port || source_ssrc != ssrc) goto done;
 
@@ -274,36 +289,75 @@ bool stream_buffer_ready(void)
     return value;
 }
 
+/* Estimate long-term buffer occupancy, not individual RTP packet arrivals.
+ * The steady-state target is half the ring, leaving room for Wi-Fi bursts.
+ * Prefill is still 100 ms. Q8 smoothing uses about 0.6-1 s of history.
+ * A fractional frame budget bounds corrections by PCM frames, rather than
+ * by the number or size of Bluetooth encoder callbacks. */
+static void update_clock(int64_t now, size_t n)
+{
+    if (now - average_at >= CLOCK_SAMPLE_US) {
+        int32_t sample_q8 = (int32_t)((used - n / 2) * 256);
+        average_q8 += (sample_q8 - average_q8) / 32;
+        average_at = now;
+
+        int32_t error = average_q8 / 256 - (int32_t)(capacity / 2);
+        int32_t band = (int32_t)(capacity / 16);
+        if (error > band) error -= band;
+        else if (error < -band) error += band;
+        else error = 0;
+        int32_t rate = error * CLOCK_MAX_PPM / (int32_t)(capacity / 4);
+        if (rate > CLOCK_MAX_PPM) rate = CLOCK_MAX_PPM;
+        if (rate < -CLOCK_MAX_PPM) rate = -CLOCK_MAX_PPM;
+        if (!rate || (rate > 0 && clock_credit < 0) ||
+            (rate < 0 && clock_credit > 0)) clock_credit = 0;
+        clock_ppm = rate;
+    }
+    clock_credit += (int64_t)(n / FRAME_BYTES) * clock_ppm;
+}
+
 size_t stream_read(uint8_t *dst, size_t len)
 {
     size_t n = len & ~(size_t)(FRAME_BYTES - 1);
     if (!n) return 0;
     /* The caller has already zero-filled the entire requested buffer. */
+    int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&mux);
-    expire_source(esp_timer_get_time());
+    expire_source(now);
     if (!enabled || !active) goto silence;
     if (!primed) {
-        if (used < target_fill) goto silence;
+        if (used < target_fill || used < n) goto silence;
         primed = true;
+        average_q8 = (int32_t)((used - n / 2) * 256);
+        average_at = now;
+        clock_credit = 0;
+        clock_ppm = 0;
     }
     if (used < n) {
         ++underflow;
         primed = false;
+        reset_clock();
         goto silence;
     }
-    /* Small corrections for independent sender and Bluetooth clocks.
-     * Drop or repeat at most one stereo frame per callback. */
-    size_t band = capacity / 8;
-    if (used > target_fill + band && used >= n + FRAME_BYTES) {
+    update_clock(now, n);
+    if (clock_credit >= CLOCK_CREDIT_UNIT && used >= n + FRAME_BYTES) {
         discard_bytes(FRAME_BYTES);
+        clock_credit -= CLOCK_CREDIT_UNIT;
         ++corrections;
-    } else if (used + band < target_fill && n >= 2 * FRAME_BYTES) {
+        ++clock_dropped;
+    } else if (clock_credit <= -CLOCK_CREDIT_UNIT && n >= 2 * FRAME_BYTES) {
         take_bytes(dst, n - FRAME_BYTES);
         memcpy(dst + n - FRAME_BYTES, dst + n - 2 * FRAME_BYTES, FRAME_BYTES);
+        clock_credit += CLOCK_CREDIT_UNIT;
         ++corrections;
+        ++clock_repeated;
+        if (clock_credit < -CLOCK_CREDIT_UNIT) clock_credit = -CLOCK_CREDIT_UNIT;
         portEXIT_CRITICAL(&mux);
         return n;
     }
+    /* Do not accumulate a large correction debt during bursts or stalls. */
+    if (clock_credit > CLOCK_CREDIT_UNIT) clock_credit = CLOCK_CREDIT_UNIT;
+    if (clock_credit < -CLOCK_CREDIT_UNIT) clock_credit = -CLOCK_CREDIT_UNIT;
     take_bytes(dst, n);
     portEXIT_CRITICAL(&mux);
     return n;
@@ -317,12 +371,19 @@ void stream_add_status(cJSON *root)
     bool a, l, en;
     uint32_t ip, received, missed, reordered, dropped, underruns, adjusted;
     size_t fill, cap, target;
+    uint32_t clock_drop, clock_repeat, prefill_drop, average;
+    int32_t ppm;
+    bool is_primed;
     portENTER_CRITICAL(&mux);
     expire_source(esp_timer_get_time());
     a = active; l = listening; en = enabled; ip = source_ip;
     fill = used; cap = capacity; target = target_fill;
     received = packets; missed = lost; reordered = late;
     dropped = overflow; underruns = underflow; adjusted = corrections;
+    clock_drop = clock_dropped; clock_repeat = clock_repeated;
+    prefill_drop = prefill_overflow;
+    average = (uint32_t)(average_q8 / 256);
+    ppm = clock_ppm; is_primed = primed;
     portEXIT_CRITICAL(&mux);
 
     cJSON *s = cJSON_AddObjectToObject(root, "stream");
@@ -344,6 +405,15 @@ void stream_add_status(cJSON *root)
     cJSON_AddNumberToObject(s, "overflow_frames", dropped);
     cJSON_AddNumberToObject(s, "underruns", underruns);
     cJSON_AddNumberToObject(s, "clock_corrections", adjusted);
+    cJSON_AddNumberToObject(s, "clock_dropped", clock_drop);
+    cJSON_AddNumberToObject(s, "clock_repeated", clock_repeat);
+    cJSON_AddNumberToObject(s, "prefill_overflow_frames", prefill_drop);
+    cJSON_AddNumberToObject(s, "clock_ppm", ppm);
+    cJSON_AddNumberToObject(s, "clock_target_ms", cap * 500 / BYTES_PER_SEC);
+    if (is_primed)
+        cJSON_AddNumberToObject(s, "average_buffer_ms", average * 1000 / BYTES_PER_SEC);
+    else
+        cJSON_AddNullToObject(s, "average_buffer_ms");
 
     /* Match the internal byte-addressable memory needed by the BT encoder.
      * The minimum free heap is a boot-time low-water mark, not a sample. */
