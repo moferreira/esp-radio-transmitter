@@ -37,7 +37,7 @@ Do not erase flash for ordinary firmware updates; that would erase saved setting
 3. Open `http://192.168.4.1/` in a browser.
 4. Scan or enter the Wi-Fi SSID and password. Choose DHCP or Static and enter IPv4 address, mask, gateway and DNS if static.
 5. Select **Save & Reboot**. Connect your computer back to the regular network.
-6. Find the ESP's IP in the serial monitor or DHCP lease table. Open it for Bluetooth Settings and Stream Status. To change network settings, use Set Factory Defaults and configure the open setup AP again.
+6. Find the ESP's IP in the DHCP lease table (or use its configured static IP). Open it for Bluetooth Settings and Stream Status. To change network settings, use Set Factory Defaults and configure the open setup AP again.
 
 If the saved network is unavailable, the ESP returns to setup mode. Setup mode remains active until configuration is saved or the device is restarted.
 
@@ -85,7 +85,7 @@ The source can also be a radio URL. Keep the speaker paired and connected. The r
 
 The PCM ring buffer is limited to 24 KiB (16 KiB fallback), targeting 100 ms prefill where capacity permits. This leaves 24 KiB more RAM than the previous 48 KiB buffer for the Bluetooth SBC encoder. On connection or reconnection, Wi-Fi scans all channels and prefers the strongest eligible AP advertising the configured SSID. This is not continuous roaming. The diagnostics section shows current Wi-Fi SSID, BSSID, channel, RSSI, free internal byte-addressable heap, minimum free heap since boot, largest contiguous free block, ring capacity and prefill target. The status page displays received and missing packets, discarded late packets, overflow frames, underruns and simple clock corrections. Short timestamp gaps are concealed with silence. Reordered packets are discarded rather than reordered. Clock drift correction uses smoothed buffer occupancy (about 0.6–1 second of history), a half-full steady-state target distinct from startup prefill, and a frame-based correction budget capped at 2500 ppm. Positive correction drops frames, negative correction repeats them. This is not a resampler. The UI shows average buffer occupancy, correction rate and separate drop/repeat counts, and overflow while not yet primed (including recovery). RTP has no authentication; use a trusted LAN.
 
-The UDP receive mailbox is configured for 16 datagrams and the RTP receiver task runs at FreeRTOS priority 16. The PCM buffer capacity and prefill are unchanged. The status page polls every five seconds to reduce transient HTTP/JSON allocations during playback. Monitor the free heap during playback because queued datagrams consume RAM.
+The UDP receive mailbox is configured for 16 datagrams and the RTP receiver task runs at FreeRTOS priority 16. The PCM buffer capacity and prefill are unchanged. For the temporary quiet-playback experiment, the status page loads a snapshot on opening and after user actions; there is no periodic polling. Use Refresh Status to obtain another snapshot. After a Bluetooth scan, refresh manually when discovery has finished. Monitor the free heap during playback because queued datagrams consume RAM.
 
 ## Updating an existing installation
 
@@ -99,6 +99,10 @@ idf.py -p /dev/ttyUSB0 flash monitor
 ```
 
 The expected mailbox setting is 16. Removing sdkconfig also resets any other local build customizations to the project defaults. Do not erase flash. The existing network and Bluetooth configuration are preserved unless you select Set Factory Defaults.
+
+## Temporary quiet-playback experiment
+
+Application and second-stage bootloader logs are disabled in sdkconfig.defaults, and the UART console is disabled. The ESP32 ROM can still emit startup messages before the firmware takes control. This is a diagnostic experiment: the audio buffer, UDP mailbox, task priorities, clock correction and stream format are unchanged. Rebuild with regenerated sdkconfig to apply these defaults. Close previously opened status pages before testing, as older copies can still poll the ESP. To minimize HTTP activity, do not refresh during playback; take a final manual snapshot after stopping the stream. Restore the previous logging defaults and polling by reverting this commit if needed.
 
 ## Planned validation
 
