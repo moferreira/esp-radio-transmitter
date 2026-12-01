@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdatomic.h>
 
 #include "freertos/FreeRTOS.h"
@@ -39,7 +40,8 @@ typedef enum { IDLE, CONNECTING, CONNECTED, DISCONNECTING } link_state_t;
 typedef enum { MEDIA_IDLE, MEDIA_STARTING, MEDIA_PLAYING, MEDIA_STOPPING } media_state_t;
 
 static SemaphoreHandle_t lock;
-static device_t devices[MAX_DEVICES];
+/* Only the pairing screen needs the scan list. */
+static device_t *devices;
 static size_t device_count;
 static peer_t saved, target;
 static bool ready, scanning, auto_connect, forget_pending;
@@ -153,6 +155,7 @@ static void finish_forget(void)
 
 static void remember_result(esp_bt_gap_cb_param_t *p)
 {
+    if (!devices) return;
     size_t i;
     for (i = 0; i < device_count; ++i)
         if (same_mac(devices[i].peer.mac, p->disc_res.bda)) break;
@@ -239,8 +242,9 @@ static void gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
 static int32_t audio_callback(uint8_t *data, int32_t len)
 {
     if (!data || len <= 0) return 0;
-    memset(data, 0, len);
-    if (atomic_load(&stream_output)) stream_read(data, len);
+    /* Copy PCM first, then zero only the unfilled part. */
+    size_t supplied = atomic_load(&stream_output) ? stream_read(data, len) : 0;
+    if (supplied < (size_t)len) memset(data + supplied, 0, (size_t)len - supplied);
     return len;
 }
 
@@ -267,10 +271,17 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
             auto_connect = true;
             if (memcmp(&saved, &target, sizeof(saved)) != 0) {
                 esp_err_t err = persist(&target);
-                saved = target;
                 if (err != ESP_OK) set_error("Connected, but saving peer failed", err);
-                else set_message("Connected and saved");
+                else {
+                    saved = target;
+                    set_message("Connected and saved");
+                }
             } else set_message("Connected");
+            if (has_peer(&saved) && same_mac(saved.mac, target.mac)) {
+                free(devices);
+                devices = NULL;
+                device_count = 0;
+            }
         } else if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             atomic_store(&stream_output, false);
             media = MEDIA_IDLE;
@@ -385,6 +396,41 @@ esp_err_t bluetooth_init(void)
     return ESP_OK;
 }
 
+bool bluetooth_has_saved_peer(void)
+{
+    if (!lock) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool result = has_peer(&saved);
+    xSemaphoreGive(lock);
+    return result;
+}
+
+bool bluetooth_pairing_complete(void)
+{
+    if (!lock) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool result = link == CONNECTED && has_peer(&saved) &&
+                  same_mac(saved.mac, target.mac);
+    xSemaphoreGive(lock);
+    return result;
+}
+
+/* Called only by the Debug Mode reporting task, never by HTTP. */
+void bluetooth_debug_report(void)
+{
+    if (!lock) return;
+    char mac[18] = "";
+    bool connected, playing, is_ready;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    connected = link == CONNECTED;
+    playing = media == MEDIA_PLAYING;
+    is_ready = ready;
+    if (has_peer(&saved)) format_mac(saved.mac, mac);
+    xSemaphoreGive(lock);
+    ESP_LOGI(TAG, "ready=%d connected=%d playing=%d peer=%s",
+             is_ready, connected, playing, mac);
+}
+
 static cJSON *peer_json(const peer_t *p)
 {
     cJSON *obj = cJSON_CreateObject();
@@ -426,7 +472,6 @@ esp_err_t bluetooth_status_handler(httpd_req_t *req)
     }
     xSemaphoreGive(lock);
     cJSON_AddItemToObject(root, "devices", list);
-    stream_add_status(root);
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!body) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
@@ -448,12 +493,19 @@ static esp_err_t do_action(const char *action, const char *mac)
     if (!ready || forget_pending) return ESP_ERR_INVALID_STATE;
     if (!strcmp(action, "scan")) {
         if (link != IDLE || scanning) return ESP_ERR_INVALID_STATE;
+        if (!devices) {
+            devices = calloc(MAX_DEVICES, sizeof(*devices));
+            if (!devices) return ESP_ERR_NO_MEM;
+        }
         auto_connect = false;
         device_count = 0;
         scanning = true;
         esp_err_t err = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 8, 0);
-        if (err != ESP_OK) scanning = false;
-        else set_message("Scanning");
+        if (err != ESP_OK) {
+            scanning = false;
+            free(devices);
+            devices = NULL;
+        } else set_message("Scanning");
         return err;
     }
     if (!strcmp(action, "connect")) {

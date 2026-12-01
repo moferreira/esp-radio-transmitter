@@ -16,8 +16,36 @@ CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 # Allow UDP reception bursts while Wi-Fi and Bluetooth share the radio.
 CONFIG_LWIP_UDP_RECVMBOX_SIZE=16
 
-# Temporary quiet-playback test: no application/bootloader logs or UART console.
+# One Classic Bluetooth speaker; keep the A2DP dependencies.
+CONFIG_BTDM_CTRL_BR_EDR_MAX_ACL_CONN=1
+CONFIG_BTDM_CTRL_BR_EDR_MAX_SYNC_CONN=0
+# CONFIG_BT_SPP_ENABLED is not set
+# CONFIG_BT_HFP_ENABLE is not set
+# CONFIG_BT_HID_ENABLED is not set
+# CONFIG_BT_PBAC_ENABLED is not set
+# CONFIG_BT_L2CAP_ENABLED is not set
+# CONFIG_BT_SDP_COMMON_ENABLED is not set
+
+# IPv4 unicast RTP and HTTP only. Keep the tested Wi-Fi RX/TX buffers.
+# CONFIG_LWIP_IPV6 is not set
+# CONFIG_LWIP_PPP_SUPPORT is not set
+# CONFIG_ESP_WIFI_CSI_ENABLED is not set
+# CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT is not set
+# CONFIG_ESP_WIFI_NAN_ENABLE is not set
+# CONFIG_ESP_WIFI_ENABLE_ROAMING_APP is not set
+# CONFIG_HTTPD_WS_SUPPORT is not set
+# CONFIG_FREERTOS_USE_TRACE_FACILITY is not set
+# CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS is not set
+# CONFIG_ESP_DEBUG_STUBS_ENABLE is not set
+CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
+
+# UART is available for Debug Mode, but ordinary application logs start off.
+# Keep the bootloader silent and avoid the per-tag log cache in RAM.
 CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
 CONFIG_LOG_DEFAULT_LEVEL_NONE=y
-CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=y
-CONFIG_ESP_CONSOLE_NONE=y
+CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
+CONFIG_LOG_DYNAMIC_LEVEL_CONTROL=y
+CONFIG_LOG_TAG_LEVEL_IMPL_NONE=y
+CONFIG_LOG_MASTER_LEVEL=y
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200

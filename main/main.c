@@ -43,11 +43,14 @@ typedef struct {
 
 static network_config_t cfg;
 static bool setup_mode;
+static bool pairing_mode;
+static bool debug_mode;
 static bool bluetooth_available;
 static esp_netif_t *sta, *ap;
 static EventGroupHandle_t events;
 static httpd_handle_t server;
 static char token[33];
+static bool restart_pending;
 
 extern const unsigned char network_html_start[] asm("_binary_network_html_start");
 extern const unsigned char bluetooth_html_start[] asm("_binary_bluetooth_html_start");
@@ -162,19 +165,46 @@ static esp_err_t home_handler(httpd_req_t *req)
     if (setup_mode) return page_handler(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_sendstr(req, (const char *)bluetooth_html_start);
+    if (pairing_mode) return httpd_resp_sendstr(req, (const char *)bluetooth_html_start);
+    /* Static control page. No scripts, polling, JSON, or status requests.
+     * The per-boot CSRF token is written only while serving this GET. */
+    static const char prefix[] =
+        "<!doctype html><html lang=en><head><meta charset=utf-8>"
+        "<meta name=viewport content=\"width=device-width, initial-scale=1\">"
+        "<link rel=icon href=\"data:,\"><title>ESP Radio Transmitter</title>"
+        "<style>body{font:16px system-ui,sans-serif;max-width:480px;margin:32px auto;padding:0 16px}"
+        "button{font:inherit;width:100%;margin:12px 0;padding:12px;cursor:pointer}</style>"
+        "</head><body><h1>ESP Radio Transmitter</h1>";
+    static const char form[] =
+        "<form method=post action=/api/mode><input type=hidden name=token value=\"";
+    static const char factory[] =
+        "<button name=action value=factory onclick=\"return confirm('Erase saved settings and reboot?')\">"
+        "Factory Defaults</button></form></body></html>";
+    esp_err_t err = httpd_resp_sendstr_chunk(req, prefix);
+    if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req,
+        debug_mode ? "<h2>Debug Mode</h2><p>Diagnostics: UART 115200 baud.</p>" :
+                     "<h2>Normal Mode</h2>");
+    if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, form);
+    if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, token);
+    if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, "\">");
+    if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req,
+        debug_mode ? "<button name=action value=normal>Normal Mode</button>" :
+                     "<button name=action value=debug>Debug Mode</button>");
+    if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, factory);
+    if (err != ESP_OK) return err;
+    return httpd_resp_send_chunk(req, NULL, 0);
 }
 
 static esp_err_t bt_get_handler(httpd_req_t *req)
 {
-    if (setup_mode || !bluetooth_available)
+    if (!pairing_mode || !bluetooth_available)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bluetooth unavailable in setup mode");
     return bluetooth_status_handler(req);
 }
 
 static esp_err_t bt_post_handler(httpd_req_t *req)
 {
-    if (setup_mode || !bluetooth_available)
+    if (!pairing_mode || !bluetooth_available)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bluetooth unavailable in setup mode");
     return bluetooth_action_handler(req, token);
 }
@@ -338,6 +368,8 @@ static esp_err_t save_handler(httpd_req_t *req)
 
 /* A reset marker is committed first. NVS is erased on the next boot, before
  * Wi-Fi or Bluetooth can open their own NVS handles or write bond data. */
+static esp_err_t schedule_factory_reset(httpd_req_t *req);
+
 static esp_err_t factory_handler(httpd_req_t *req)
 {
     char body[64];
@@ -352,6 +384,12 @@ static esp_err_t factory_handler(httpd_req_t *req)
     body[received] = 0;
     if (strcmp(body, token))
         return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Invalid configuration token");
+    return schedule_factory_reset(req);
+}
+
+static esp_err_t schedule_factory_reset(httpd_req_t *req)
+{
+    if (restart_pending) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Restart pending");
     nvs_handle_t nvs;
     esp_err_t err = nvs_open("factory_reset", NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
@@ -361,7 +399,61 @@ static esp_err_t factory_handler(httpd_req_t *req)
     }
     if (err != ESP_OK)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot schedule factory reset");
+    restart_pending = true;
     httpd_resp_sendstr(req, "Factory reset scheduled. Rebooting into ESP-Radio-Setup...");
+    vTaskDelay(pdMS_TO_TICKS(1200));
+    esp_restart();
+    return ESP_OK;
+}
+
+static bool load_debug_mode(void)
+{
+    nvs_handle_t nvs;
+    uint8_t value = 0;
+    if (nvs_open("radio_mode", NVS_READONLY, &nvs) == ESP_OK) {
+        nvs_get_u8(nvs, "debug", &value);
+        nvs_close(nvs);
+    }
+    return value == 1;
+}
+
+static esp_err_t mode_handler(httpd_req_t *req)
+{
+    if (setup_mode || restart_pending)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Mode switch unavailable");
+    char body[96];
+    if (!req->content_len || req->content_len >= sizeof(body))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid mode request");
+    size_t received = 0;
+    while (received < req->content_len) {
+        int n = httpd_req_recv(req, body + received, req->content_len - received);
+        if (n <= 0) return ESP_FAIL;
+        received += n;
+    }
+    body[received] = 0;
+    char expected[48];
+    snprintf(expected, sizeof(expected), "token=%s&action=", token);
+    size_t prefix = strlen(expected);
+    if (strncmp(body, expected, prefix))
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Invalid configuration token");
+    const char *action = body + prefix;
+    if (!strcmp(action, "factory")) return schedule_factory_reset(req);
+    bool next_debug = !strcmp(action, "debug");
+    if (!next_debug && strcmp(action, "normal"))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unknown mode");
+    if (pairing_mode && (next_debug || !bluetooth_pairing_complete()))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Complete Bluetooth pairing first");
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open("radio_mode", NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, "debug", next_debug);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot save mode");
+    restart_pending = true;
+    httpd_resp_sendstr(req, next_debug ? "Rebooting into Debug Mode..." : "Rebooting into Normal Mode...");
     vTaskDelay(pdMS_TO_TICKS(1200));
     esp_restart();
     return ESP_OK;
@@ -390,22 +482,51 @@ static esp_err_t network_page_handler(httpd_req_t *req)
 
 static void start_web(void)
 {
+    bool configuring = setup_mode || pairing_mode;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.stack_size = 8192;
-    config.max_uri_handlers = 8;
-    ESP_ERROR_CHECK(httpd_start(&server, &config));
-    const httpd_uri_t routes[] = {
-        { .uri = "/", .method = HTTP_GET, .handler = home_handler },
-        { .uri = "/network", .method = HTTP_GET, .handler = network_page_handler },
-        { .uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_handler },
-        { .uri = "/api/bluetooth", .method = HTTP_GET, .handler = bt_get_handler },
-        { .uri = "/api/bluetooth", .method = HTTP_POST, .handler = bt_post_handler },
-        { .uri = "/api/config", .method = HTTP_GET, .handler = config_handler },
-        { .uri = "/api/scan", .method = HTTP_GET, .handler = scan_handler },
-        { .uri = "/api/config", .method = HTTP_POST, .handler = save_handler }
+    config.stack_size = configuring ? 8192 : 4096;
+    config.max_open_sockets = configuring ? 3 : 2;
+    config.lru_purge_enable = true;
+    config.max_uri_handlers = configuring ? 6 : 2;
+    config.max_resp_headers = 4;
+    config.backlog_conn = 2;
+    config.task_priority = configuring ? 5 : 3;
+    esp_err_t err = httpd_start(&server, &config);
+    if (err != ESP_OK) {
+        server = NULL;
+        ESP_LOGE(TAG, "HTTP start: %s", esp_err_to_name(err));
+        return;
+    }
+    const httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = home_handler};
+    const httpd_uri_t mode = {.uri = "/api/mode", .method = HTTP_POST, .handler = mode_handler};
+    const httpd_uri_t factory = {.uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_handler};
+    const httpd_uri_t configuration = {.uri = "/api/config", .method = HTTP_GET, .handler = config_handler};
+    const httpd_uri_t network_routes[] = {
+        {.uri = "/network", .method = HTTP_GET, .handler = network_page_handler},
+        {.uri = "/api/scan", .method = HTTP_GET, .handler = scan_handler},
+        {.uri = "/api/config", .method = HTTP_POST, .handler = save_handler}
     };
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i)
-        ESP_ERROR_CHECK(httpd_register_uri_handler(server, &routes[i]));
+    const httpd_uri_t pairing_routes[] = {
+        {.uri = "/api/bluetooth", .method = HTTP_GET, .handler = bt_get_handler},
+        {.uri = "/api/bluetooth", .method = HTTP_POST, .handler = bt_post_handler}
+    };
+    err = httpd_register_uri_handler(server, &root);
+    if (err == ESP_OK && !setup_mode) err = httpd_register_uri_handler(server, &mode);
+    if (err == ESP_OK && configuring) err = httpd_register_uri_handler(server, &configuration);
+    if (err == ESP_OK && configuring) err = httpd_register_uri_handler(server, &factory);
+    if (err == ESP_OK && setup_mode) {
+        for (size_t i = 0; i < sizeof(network_routes)/sizeof(network_routes[0]) && err == ESP_OK; ++i)
+            err = httpd_register_uri_handler(server, &network_routes[i]);
+    }
+    if (err == ESP_OK && pairing_mode) {
+        for (size_t i = 0; i < sizeof(pairing_routes)/sizeof(pairing_routes[0]) && err == ESP_OK; ++i)
+            err = httpd_register_uri_handler(server, &pairing_routes[i]);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "HTTP routes: %s", esp_err_to_name(err));
+        httpd_stop(server);
+        server = NULL;
+    }
 }
 
 static void start_setup(void)
@@ -417,6 +538,11 @@ static void start_setup(void)
     }
     ESP_ERROR_CHECK(esp_wifi_stop());
     setup_mode = true;
+    pairing_mode = false;
+    esp_log_level_set("*", ESP_LOG_NONE);
+    esp_log_set_level_master(ESP_LOG_NONE);
+    if (!ap) ap = esp_netif_create_default_wifi_ap();
+    if (!ap) abort();
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     wifi_config_t setup = {0};
     strcpy((char *)setup.ap.ssid, SETUP_SSID);
@@ -431,18 +557,31 @@ static void start_setup(void)
     start_web();
 }
 
+static void debug_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        bluetooth_debug_report();
+        stream_debug_report();
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
 void app_main(void)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
     reset_if_requested();
+    debug_mode = load_debug_mode();
+    esp_log_level_set("*", debug_mode ? ESP_LOG_INFO : ESP_LOG_NONE);
+    esp_log_set_level_master(debug_mode ? ESP_LOG_INFO : ESP_LOG_NONE);
+    if (debug_mode) ESP_LOGI(TAG, "Debug Mode: serial diagnostics every 5 seconds");
     bool configured = load_config();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     events = xEventGroupCreate();
     if (!events) abort();
     sta = esp_netif_create_default_wifi_sta();
-    ap = esp_netif_create_default_wifi_ap();
-    if (!sta || !ap) abort();
+    if (!sta) abort();
 
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
@@ -475,11 +614,16 @@ void app_main(void)
     esp_err_t bt_err = bluetooth_init();
     bluetooth_available = bt_err == ESP_OK;
     if (!bluetooth_available) ESP_LOGE(TAG, "Bluetooth initialization failed: %s", esp_err_to_name(bt_err));
-    else {
-        esp_err_t rx_err = stream_init();
-        if (rx_err != ESP_OK) ESP_LOGE(TAG, "Stream initialization failed: %s", esp_err_to_name(rx_err));
-    }
+    pairing_mode = !bluetooth_available || !bluetooth_has_saved_peer();
+    /* Allocate the small control server before choosing the PCM ring size. */
     start_web();
+    if (server == NULL && pairing_mode) abort();
+    if (bluetooth_available && !pairing_mode) {
+        esp_err_t rx_err = stream_init(debug_mode);
+        if (rx_err != ESP_OK) ESP_LOGE(TAG, "Stream initialization failed: %s", esp_err_to_name(rx_err));
+        if (debug_mode && xTaskCreate(debug_task, "serial_debug", 4096, NULL, 2, NULL) != pdPASS)
+            ESP_LOGE(TAG, "Cannot allocate serial reporting task");
+    }
 
     /* Recover after a later network loss, using the same 30-second budget. */
     for (;;) {
@@ -491,9 +635,10 @@ void app_main(void)
         ESP_LOGW(TAG, "Network lost; reconnecting");
         esp_wifi_disconnect();
         if (!connect_station()) {
-            ESP_LOGW(TAG, "Network unavailable; entering setup mode");
-            start_setup();
-            return;
+            /* Reboot to release the audio and BT allocations. If the saved
+             * network is still unavailable, boot enters the Wi-Fi setup AP. */
+            ESP_LOGW(TAG, "Network unavailable; restarting");
+            esp_restart();
         }
     }
 }

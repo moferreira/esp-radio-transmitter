@@ -99,10 +99,10 @@ $('settings').addEventListener('submit', async e => {
     const res = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
     const message = await res.text();
     if (!res.ok) throw Error(message);
-    $('status').textContent = message + ' Reconnect to your regular Wi-Fi network and open the new IP address (see serial monitor or router).';
+    $('status').textContent = message + ' Reconnect to your regular Wi-Fi network and open the new IP address (see the router or the static address you selected).';
     $('password').value = '';
   } catch(e) {
-    $('status').textContent = e.message + ' If the ESP restarted, check the serial monitor.';
+    $('status').textContent = e.message + ' If the ESP restarted, check the router for its new address.';
     $('save').disabled = false;
     $('scan').disabled = false;
   }

@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -36,14 +37,14 @@ static bool enabled, listening, active, started;
 static int64_t last_packet;
 static uint32_t source_ip, source_ssrc;
 static uint16_t source_port, next_seq;
-#if ENABLE_DIAGNOSTICS
-static bool starving;
-static uint32_t packets, lost, late, overflow, underflow, corrections;
-static uint32_t clock_dropped, clock_repeated, startup_overflow, missing_frames;
-#define DIAG(...) do { __VA_ARGS__; } while (0)
-#else
-#define DIAG(...) do { } while (0)
-#endif
+typedef struct {
+    bool starving;
+    uint32_t packets, lost, late, overflow, underflow, corrections;
+    uint32_t clock_dropped, clock_repeated, startup_overflow, missing_frames;
+} stream_diag_t;
+static stream_diag_t *diag;
+static TaskHandle_t rx_task_handle;
+#define DIAG(...) do { if (diag) { __VA_ARGS__; } } while (0)
 static int32_t average_q8, clock_ppm;
 static int64_t average_at, clock_credit;
 
@@ -59,7 +60,7 @@ static void clear_buffer(void)
 {
     read_pos = write_pos = used = 0;
     started = false;
-    DIAG(starving = false);
+    DIAG(diag->starving = false);
     reset_clock();
 }
 
@@ -84,8 +85,8 @@ static void put_bytes(const uint8_t *data, size_t n)
     if (n > capacity - used) {
         size_t drop = n - (capacity - used);
         discard_bytes(drop);
-        DIAG(overflow += drop / FRAME_BYTES;
-             if (!started) startup_overflow += drop / FRAME_BYTES);
+        DIAG(diag->overflow += drop / FRAME_BYTES;
+             if (!started) diag->startup_overflow += drop / FRAME_BYTES);
     }
     size_t first = capacity - write_pos;
     if (first > n) first = n;
@@ -155,20 +156,20 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
         next_seq = seq;
         first_packet = true;
         clear_buffer();
-        DIAG(packets = lost = late = overflow = underflow = corrections = 0;
-             clock_dropped = clock_repeated = startup_overflow = missing_frames = 0);
+        DIAG(diag->packets = diag->lost = diag->late = diag->overflow = diag->underflow = diag->corrections = 0;
+             diag->clock_dropped = diag->clock_repeated = diag->startup_overflow = diag->missing_frames = 0);
     } else if (source_ip != from->sin_addr.s_addr ||
                source_port != from->sin_port || source_ssrc != ssrc) goto done;
 
     int16_t seq_delta = (int16_t)(seq - next_seq);
-    if (seq_delta < 0) { DIAG(++late); goto done; }
-    DIAG(lost += (uint16_t)seq_delta);
+    if (seq_delta < 0) { DIAG(++diag->late); goto done; }
+    DIAG(diag->lost += (uint16_t)seq_delta);
     /* Experiment: ignore RTP timestamps, preserving all queued audio.
      * Sequence numbers are still used for loss and duplicate/late detection. */
     put_bytes(p + off, bytes);
     next_seq = seq + 1;
     last_packet = now;
-    DIAG(++packets);
+    DIAG(++diag->packets);
 done:
     portEXIT_CRITICAL(&mux);
     if (first_packet && wakeup_task) xTaskNotifyGive(wakeup_task);
@@ -225,28 +226,37 @@ static void receiver_task(void *arg)
     }
 }
 
-esp_err_t stream_init(void)
+esp_err_t stream_init(bool debug_mode)
 {
-    /* Reserve more internal RAM for the Bluetooth SBC encoder. The previous
-     * 48 KiB ring caused allocation failures during simultaneous playback. */
-    const size_t sizes[] = {40960, 32768, 24576, 16384};
+    if (debug_mode) {
+        diag = calloc(1, sizeof(*diag));
+        if (!diag) return ESP_ERR_NO_MEM;
+    }
+    /* Try a larger ring after HTTP and BT initialization. The reserve is a
+     * boot-time allocation guard, not a guarantee of later encoder memory. */
+    const size_t sizes[] = {65536, 57344, 49152, 40960, 32768, 24576, 16384};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
-            sizes[i] + 32768) continue;
+            sizes[i] + 49152) continue;
         ring = heap_caps_malloc(sizes[i], MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (ring) { capacity = sizes[i]; break; }
     }
     if (!ring) {
         ESP_LOGE(TAG, "Not enough internal RAM for RTP buffer");
+        free(diag);
+        diag = NULL;
         return ESP_ERR_NO_MEM;
     }
     enabled = true;
     /* Drain the UDP mailbox promptly when the Wi-Fi driver delivers bursts. */
-    if (xTaskCreate(receiver_task, "rtp_rx", 5120, NULL, RTP_TASK_PRIORITY, NULL) != pdPASS) {
+    if (xTaskCreatePinnedToCore(receiver_task, "rtp_rx", 5120, NULL,
+                                RTP_TASK_PRIORITY, &rx_task_handle, 1) != pdPASS) {
         free(ring);
         ring = NULL;
         capacity = 0;
         enabled = false;
+        free(diag);
+        diag = NULL;
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "RTP task priority: %d; UDP mailbox: %d",
@@ -286,7 +296,7 @@ void stream_set_wakeup_task(TaskHandle_t task)
 static void update_clock(int64_t now, size_t n)
 {
     if (now - average_at >= CLOCK_SAMPLE_US) {
-        int32_t sample_q8 = (int32_t)((used - n / 2) * 256);
+        int32_t sample_q8 = (int32_t)(used >= n / 2 ? used - n / 2 : 0) * 256;
         average_q8 += (sample_q8 - average_q8) / 32;
         average_at = now;
 
@@ -309,7 +319,7 @@ size_t stream_read(uint8_t *dst, size_t len)
 {
     size_t n = len & ~(size_t)(FRAME_BYTES - 1);
     if (!n) return 0;
-    /* The caller has already zero-filled the entire requested buffer. */
+    /* The caller zero-fills only the tail not supplied by this function. */
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&mux);
     expire_source(now);
@@ -326,25 +336,25 @@ size_t stream_read(uint8_t *dst, size_t len)
         /* Use every available complete frame; only the missing tail is silent.
          * Resume immediately on the next callback, without rebuffering. */
         size_t available = used;
-        DIAG(if (!starving) ++underflow;
-             starving = true;
-             missing_frames += (n - available) / FRAME_BYTES);
+        DIAG(if (!diag->starving) ++diag->underflow;
+             diag->starving = true;
+             diag->missing_frames += (n - available) / FRAME_BYTES);
         if (available) take_bytes(dst, available);
         clock_credit = 0;
         portEXIT_CRITICAL(&mux);
         return available;
     }
-    DIAG(starving = false);
+    DIAG(diag->starving = false);
     update_clock(now, n);
     if (clock_credit >= CLOCK_CREDIT_UNIT && used >= n + FRAME_BYTES) {
         discard_bytes(FRAME_BYTES);
         clock_credit -= CLOCK_CREDIT_UNIT;
-        DIAG(++corrections; ++clock_dropped);
+        DIAG(++diag->corrections; ++diag->clock_dropped);
     } else if (clock_credit <= -CLOCK_CREDIT_UNIT && n >= 2 * FRAME_BYTES) {
         take_bytes(dst, n - FRAME_BYTES);
         memcpy(dst + n - FRAME_BYTES, dst + n - 2 * FRAME_BYTES, FRAME_BYTES);
         clock_credit += CLOCK_CREDIT_UNIT;
-        DIAG(++corrections; ++clock_repeated);
+        DIAG(++diag->corrections; ++diag->clock_repeated);
         if (clock_credit < -CLOCK_CREDIT_UNIT) clock_credit = -CLOCK_CREDIT_UNIT;
         portEXIT_CRITICAL(&mux);
         return n;
@@ -360,90 +370,49 @@ silence:
     return 0;
 }
 
-void stream_add_status(cJSON *root)
+/* No HTTP status or Wi-Fi queries in Normal Mode. Snapshot counters under
+ * the ring lock, then perform potentially slow serial output outside it. */
+void stream_debug_report(void)
 {
-    bool a, l, en;
+    if (!diag) return;
+    stream_diag_t d;
+    size_t fill, cap;
+    int32_t ppm, avg;
+    bool a, l;
     uint32_t ip;
-    size_t cap;
-#if ENABLE_DIAGNOSTICS
-    uint32_t received, missed, reordered, dropped, underruns, adjusted;
-    size_t fill;
-    uint32_t clock_drop, clock_repeat, startup_drop, average, missing;
-    int32_t ppm;
-    bool is_started;
-#endif
     portENTER_CRITICAL(&mux);
-    expire_source(esp_timer_get_time());
-    a = active; l = listening; en = enabled; ip = source_ip;
-    cap = capacity;
-#if ENABLE_DIAGNOSTICS
+    d = *diag;
     fill = used;
-    received = packets; missed = lost; reordered = late;
-    dropped = overflow; underruns = underflow; adjusted = corrections;
-    clock_drop = clock_dropped; clock_repeat = clock_repeated;
-    startup_drop = startup_overflow; missing = missing_frames;
-    average = (uint32_t)(average_q8 / 256);
-    ppm = clock_ppm; is_started = started;
-#endif
+    cap = capacity;
+    ppm = clock_ppm;
+    avg = average_q8 / 256;
+    a = active;
+    l = listening;
+    ip = source_ip;
     portEXIT_CRITICAL(&mux);
-
-    cJSON *s = cJSON_AddObjectToObject(root, "stream");
-    if (!s) return;
-    char address[16] = "";
     ip4_addr_t v4 = {.addr = ip};
-    if (a) ip4addr_ntoa_r(&v4, address, sizeof(address));
-    cJSON_AddBoolToObject(s, "available", en && l);
-    cJSON_AddBoolToObject(s, "receiving", a);
-    cJSON_AddStringToObject(s, "source_ip", address);
-    cJSON_AddNumberToObject(s, "port", STREAM_PORT);
-    cJSON_AddNumberToObject(s, "buffer_bytes", cap);
-    cJSON_AddBoolToObject(s, "diagnostics", ENABLE_DIAGNOSTICS);
-#if ENABLE_DIAGNOSTICS
-    cJSON_AddNumberToObject(s, "buffer_percent", cap ? 100.0 * fill / cap : 0);
-    cJSON_AddNumberToObject(s, "buffer_ms", fill * 1000 / BYTES_PER_SEC);
-    cJSON_AddNumberToObject(s, "prefill_ms", 0);
-    cJSON_AddNumberToObject(s, "packets", received);
-    cJSON_AddNumberToObject(s, "lost", missed);
-    cJSON_AddNumberToObject(s, "late", reordered);
-    cJSON_AddNumberToObject(s, "overflow_frames", dropped);
-    cJSON_AddNumberToObject(s, "underruns", underruns);
-    cJSON_AddNumberToObject(s, "clock_corrections", adjusted);
-    cJSON_AddNumberToObject(s, "clock_dropped", clock_drop);
-    cJSON_AddNumberToObject(s, "clock_repeated", clock_repeat);
-    cJSON_AddNumberToObject(s, "startup_overflow_frames", startup_drop);
-    cJSON_AddNumberToObject(s, "missing_frames", missing);
-    cJSON_AddNumberToObject(s, "clock_ppm", ppm);
-    cJSON_AddNumberToObject(s, "clock_target_ms", cap * 500 / BYTES_PER_SEC);
-    if (is_started)
-        cJSON_AddNumberToObject(s, "average_buffer_ms", average * 1000 / BYTES_PER_SEC);
-    else
-        cJSON_AddNullToObject(s, "average_buffer_ms");
-
-    /* Match the internal byte-addressable memory needed by the BT encoder.
-     * The minimum free heap is a boot-time low-water mark, not a sample. */
+    char addr[16] = "-";
+    if (a) ip4addr_ntoa_r(&v4, addr, sizeof(addr));
+    ESP_LOGI(TAG, "UDP listening=%d active=%d source=%s buffer=%u/%u B (%u ms) average=%u ms target=%u ms clock=%" PRId32 " ppm",
+             l, a, addr, (unsigned)fill, (unsigned)cap,
+             (unsigned)(fill * 1000 / BYTES_PER_SEC),
+             (unsigned)((avg > 0 ? (size_t)avg : 0) * 1000 / BYTES_PER_SEC),
+             (unsigned)(cap * 500 / BYTES_PER_SEC), ppm);
+    ESP_LOGI(TAG, "packets=%" PRIu32 " lost=%" PRIu32 " late=%" PRIu32
+             " underruns=%" PRIu32 " overflow=%" PRIu32 " startup_overflow=%" PRIu32
+             " missing_frames=%" PRIu32 " clock_corrections=%" PRIu32
+             " clock_drops=%" PRIu32 " clock_repeats=%" PRIu32,
+             d.packets, d.lost, d.late, d.underflow, d.overflow, d.startup_overflow,
+             d.missing_frames, d.corrections, d.clock_dropped, d.clock_repeated);
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    cJSON_AddNumberToObject(s, "heap_free", heap_caps_get_free_size(caps));
-    cJSON_AddNumberToObject(s, "heap_min_free", heap_caps_get_minimum_free_size(caps));
-    cJSON_AddNumberToObject(s, "heap_largest_block", heap_caps_get_largest_free_block(caps));
-
-    wifi_ap_record_t ap_info = {0};
-    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
-        char ssid[33] = {0};
-        memcpy(ssid, ap_info.ssid, sizeof(ssid) - 1);
-        char bssid[18];
-        snprintf(bssid, sizeof(bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
-                 (unsigned)ap_info.bssid[0], (unsigned)ap_info.bssid[1],
-                 (unsigned)ap_info.bssid[2], (unsigned)ap_info.bssid[3],
-                 (unsigned)ap_info.bssid[4], (unsigned)ap_info.bssid[5]);
-        cJSON_AddStringToObject(s, "wifi_ssid", ssid);
-        cJSON_AddStringToObject(s, "wifi_bssid", bssid);
-        cJSON_AddNumberToObject(s, "wifi_channel", ap_info.primary);
-        cJSON_AddNumberToObject(s, "wifi_rssi", ap_info.rssi);
-    } else {
-        cJSON_AddNullToObject(s, "wifi_ssid");
-        cJSON_AddNullToObject(s, "wifi_bssid");
-        cJSON_AddNullToObject(s, "wifi_channel");
-        cJSON_AddNullToObject(s, "wifi_rssi");
-    }
-#endif
+    ESP_LOGI(TAG, "heap free=%u minimum=%u largest=%u RTP stack minimum free=%u B",
+             (unsigned)heap_caps_get_free_size(caps),
+             (unsigned)heap_caps_get_minimum_free_size(caps),
+             (unsigned)heap_caps_get_largest_free_block(caps),
+             rx_task_handle ? (unsigned)uxTaskGetStackHighWaterMark(rx_task_handle) : 0);
+    wifi_ap_record_t ap = {0};
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+        ESP_LOGI(TAG, "Wi-Fi SSID=%.32s BSSID=%02X:%02X:%02X:%02X:%02X:%02X channel=%u RSSI=%d dBm",
+                 (char *)ap.ssid, ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                 ap.bssid[3], ap.bssid[4], ap.bssid[5], ap.primary, ap.rssi);
 }
