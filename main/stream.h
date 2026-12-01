@@ -11,6 +11,9 @@
 /* Diagnostics are allocated only in Debug Mode. */
 esp_err_t stream_init(bool debug_mode);
 void stream_disable(void);
+/* Only used immediately before an update/reboot, never resumes in place. */
+void stream_release_for_update(void);
+bool stream_is_listening(void);
 bool stream_active(void);
 /* Register before stream_init; the first valid RTP packet wakes this task. */
 void stream_set_wakeup_task(TaskHandle_t task);

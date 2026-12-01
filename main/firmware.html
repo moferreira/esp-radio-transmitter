@@ -1,0 +1,53 @@
+<section style="border-top:1px solid #ccc;margin-top:24px;padding-top:12px">
+<h2>Firmware Update</h2>
+<p><small>Select the OTA application binary, not a complete 4 MiB flash image. Audio will stop during the update. Wi-Fi and Bluetooth settings are preserved.</small></p>
+<form id="firmware-form">
+<input id="firmware-file" type="file" accept=".bin,application/octet-stream" required>
+<button id="firmware-upload" type="submit">Upload Firmware &amp; Restart</button>
+</form>
+<progress id="firmware-progress" style="width:100%" max="100" value="0" hidden></progress>
+<p id="firmware-status" role="status" style="overflow-wrap:anywhere"></p>
+</section>
+<script>
+(function(){
+  var form=document.getElementById("firmware-form");
+  var file=document.getElementById("firmware-file");
+  var button=document.getElementById("firmware-upload");
+  var progress=document.getElementById("firmware-progress");
+  var status=document.getElementById("firmware-status");
+  form.addEventListener("submit",function(event){
+    event.preventDefault();
+    var bin=file.files[0];
+    if(!bin||!/\.bin$/i.test(bin.name)||bin.size<320||bin.size>0x1f0000){
+      status.textContent="Select a valid OTA application .bin (maximum 1984 KiB).";
+      return;
+    }
+    if(!confirm("Stop audio, upload firmware and restart?"))return;
+    var token=document.querySelector('input[name="token"]').value;
+    button.disabled=true;
+    file.disabled=true;
+    progress.hidden=false;
+    progress.value=0;
+    status.textContent="Uploading... Do not disconnect power.";
+    var xhr=new XMLHttpRequest();
+    xhr.open("POST","/api/firmware");
+    xhr.timeout=210000;
+    xhr.setRequestHeader("Content-Type","application/octet-stream");
+    xhr.setRequestHeader("X-Radio-Token",token);
+    xhr.upload.onprogress=function(e){
+      if(e.lengthComputable)progress.value=100*e.loaded/e.total;
+    };
+    xhr.onload=function(){
+      status.textContent=xhr.responseText+" Reopen the main page after the ESP restarts.";
+      if(xhr.status>=200&&xhr.status<300)progress.value=100;
+      else {button.disabled=false;file.disabled=false;}
+    };
+    xhr.onerror=xhr.ontimeout=function(){
+      status.textContent="Connection ended. Reopen the main page to check the running version before retrying.";
+      button.disabled=false;file.disabled=false;
+    };
+    xhr.send(bin);
+  });
+})();
+</script>
+</body></html>

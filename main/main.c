@@ -24,6 +24,7 @@
 #include "cJSON.h"
 #include "bluetooth.h"
 #include "stream.h"
+#include "firmware.h"
 
 #define SETUP_SSID "ESP-Radio-Setup"
 #define CONNECT_TIMEOUT_US (30LL * 1000000)
@@ -179,7 +180,7 @@ static esp_err_t home_handler(httpd_req_t *req)
         "<form method=post action=/api/mode><input type=hidden name=token value=\"";
     static const char factory[] =
         "<button name=action value=factory onclick=\"return confirm('Erase saved settings and reboot?')\">"
-        "Factory Defaults</button></form></body></html>";
+        "Factory Defaults</button></form>";
     esp_err_t err = httpd_resp_sendstr_chunk(req, prefix);
     if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req,
         debug_mode ? "<h2>Debug Mode</h2><p>Diagnostics: UART 115200 baud.</p>" :
@@ -191,6 +192,7 @@ static esp_err_t home_handler(httpd_req_t *req)
         debug_mode ? "<button name=action value=normal>Normal Mode</button>" :
                      "<button name=action value=debug>Debug Mode</button>");
     if (err == ESP_OK) err = httpd_resp_sendstr_chunk(req, factory);
+    if (err == ESP_OK) err = firmware_page(req);
     if (err != ESP_OK) return err;
     return httpd_resp_send_chunk(req, NULL, 0);
 }
@@ -389,7 +391,7 @@ static esp_err_t factory_handler(httpd_req_t *req)
 
 static esp_err_t schedule_factory_reset(httpd_req_t *req)
 {
-    if (restart_pending) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Restart pending");
+    if (restart_pending || firmware_trial_pending()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Restart or first-boot check pending");
     nvs_handle_t nvs;
     esp_err_t err = nvs_open("factory_reset", NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
@@ -419,7 +421,7 @@ static bool load_debug_mode(void)
 
 static esp_err_t mode_handler(httpd_req_t *req)
 {
-    if (setup_mode || restart_pending)
+    if (setup_mode || restart_pending || firmware_trial_pending())
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Mode switch unavailable");
     char body[96];
     if (!req->content_len || req->content_len >= sizeof(body))
@@ -480,6 +482,13 @@ static esp_err_t network_page_handler(httpd_req_t *req)
     return setup_mode ? page_handler(req) : home_handler(req);
 }
 
+static esp_err_t firmware_handler(httpd_req_t *req)
+{
+    if (setup_mode || pairing_mode)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Complete setup first");
+    return firmware_upload(req, token, &restart_pending);
+}
+
 static void start_web(void)
 {
     bool configuring = setup_mode || pairing_mode;
@@ -487,7 +496,7 @@ static void start_web(void)
     config.stack_size = configuring ? 8192 : 4096;
     config.max_open_sockets = configuring ? 3 : 2;
     config.lru_purge_enable = true;
-    config.max_uri_handlers = configuring ? 6 : 2;
+    config.max_uri_handlers = configuring ? 6 : 3;
     config.max_resp_headers = configuring ? 8 : 4;
     config.backlog_conn = 2;
     config.task_priority = configuring ? 5 : 3;
@@ -499,6 +508,7 @@ static void start_web(void)
     }
     const httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = home_handler};
     const httpd_uri_t mode = {.uri = "/api/mode", .method = HTTP_POST, .handler = mode_handler};
+    const httpd_uri_t firmware = {.uri = "/api/firmware", .method = HTTP_POST, .handler = firmware_handler};
     const httpd_uri_t factory = {.uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_handler};
     const httpd_uri_t configuration = {.uri = "/api/config", .method = HTTP_GET, .handler = config_handler};
     const httpd_uri_t network_routes[] = {
@@ -512,6 +522,7 @@ static void start_web(void)
     };
     err = httpd_register_uri_handler(server, &root);
     if (err == ESP_OK && !setup_mode) err = httpd_register_uri_handler(server, &mode);
+    if (err == ESP_OK && !configuring) err = httpd_register_uri_handler(server, &firmware);
     if (err == ESP_OK && configuring) err = httpd_register_uri_handler(server, &configuration);
     if (err == ESP_OK && configuring) err = httpd_register_uri_handler(server, &factory);
     if (err == ESP_OK && setup_mode) {
@@ -570,6 +581,7 @@ static void debug_task(void *arg)
 
 void app_main(void)
 {
+    firmware_trial_begin();
     ESP_ERROR_CHECK(nvs_flash_init());
     reset_if_requested();
     debug_mode = load_debug_mode();
@@ -606,7 +618,11 @@ void app_main(void)
 
     if (!configured || (cfg.use_static && apply_static_ip() != ESP_OK) ||
         !connect_station()) {
+        /* A configured device that cannot rejoin its network after an OTA
+         * must fall back, not silently approve the new firmware. */
+        if (configured && firmware_trial_pending()) firmware_trial_finish(false);
         start_setup();
+        firmware_trial_finish(server != NULL);
         return;
     }
     ESP_LOGI(TAG, "Network ready; HTTP server on port 80");
@@ -622,11 +638,28 @@ void app_main(void)
     /* Allocate the small control server before choosing the PCM ring size. */
     start_web();
     if (server == NULL && pairing_mode) abort();
+    bool healthy = bluetooth_available && server != NULL;
     if (bluetooth_available && !pairing_mode) {
         esp_err_t rx_err = stream_init(debug_mode);
-        if (rx_err != ESP_OK) ESP_LOGE(TAG, "Stream initialization failed: %s", esp_err_to_name(rx_err));
-        if (debug_mode && xTaskCreate(debug_task, "serial_debug", 4096, NULL, 2, NULL) != pdPASS)
+        if (rx_err != ESP_OK) {
+            healthy = false;
+            ESP_LOGE(TAG, "Stream initialization failed: %s", esp_err_to_name(rx_err));
+        }
+        if (debug_mode && xTaskCreate(debug_task, "serial_debug", 4096, NULL, 2, NULL) != pdPASS) {
+            healthy = false;
             ESP_LOGE(TAG, "Cannot allocate serial reporting task");
+        }
+    }
+
+    /* Only the first boot after OTA waits for actual A2DP initialization
+     * and UDP bind. A powered-off speaker or inactive sender is not a fault. */
+    if (firmware_trial_pending()) {
+        for (int i = 0; healthy && i < 50 &&
+             (!bluetooth_ready() || (!pairing_mode && !stream_is_listening())); ++i)
+            vTaskDelay(pdMS_TO_TICKS(100));
+        firmware_trial_finish(healthy && bluetooth_ready() &&
+            (pairing_mode || stream_is_listening()) &&
+            (xEventGroupGetBits(events) & READY));
     }
 
     /* Recover after a later network loss, using the same 30-second budget. */

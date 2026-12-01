@@ -14,8 +14,8 @@ ESP32, 4 MB flash, 240 MHz, ESP-IDF 5.5.x; no PSRAM dependency.
   No RTP audio receiver is allocated while configuring.
 - **Normal Mode:** If Wi-Fi and a Bluetooth peer are already saved, the ESP
   enters this mode automatically (unless Debug Mode was selected).
-  Reconnection to the saved speaker is automatic. The web page has only
-  **Debug Mode** and **Factory Defaults** buttons. It has no periodic
+  Reconnection to the saved speaker is automatic. The web page offers
+  **Debug Mode**, **Factory Defaults** and **Firmware Update**. It has no periodic
   polling, JSON status API or stream statistics.
 - **Debug Mode:** Select Debug Mode on the normal page; the ESP saves a mode
   flag in NVS and reboots. Audio works as in Normal Mode, with optional
@@ -26,7 +26,7 @@ ESP32, 4 MB flash, 240 MHz, ESP-IDF 5.5.x; no PSRAM dependency.
   internal heap, Wi-Fi signal and Bluetooth state, including stack
   high-water marks for the receiver and Bluetooth tasks. Standard
   application/IDF logs up to INFO are enabled. The web page offers
-  **Normal Mode** and **Factory Defaults** only. Reopen the root page after
+  **Normal Mode**, **Factory Defaults** and **Firmware Update**. Reopen the root page after
   a mode-change reboot.
 
 Factory Defaults schedules a full NVS erase on reboot before Wi-Fi and
@@ -36,7 +36,7 @@ Factory Defaults. A speaker may remember an old bond after factory reset.
 
 The HTTP server remains available on port 80. Setup uses the larger
 configuration server; operational modes use a 4 KiB server stack, two
-client sockets, and only GET / and POST /api/mode. Forms carry a per-boot
+client sockets, GET /, POST /api/mode and POST /api/firmware. Forms carry a per-boot
 CSRF token; the normal/debug page performs no requests after loading unless
 the user clicks a button. HTTP and RTP are unauthenticated/unencrypted:
 use a trusted LAN only. Never expose them to the Internet. Setup AP is
@@ -44,8 +44,8 @@ open by design; Wi-Fi credentials are stored in unencrypted NVS.
 
 ## Build and update
 
-The tested previous PCM firmware remains available on branch `stable-pcm`
-(commit `fedd1ad`).
+The tested pre-OTA optimized firmware is on branch `stable-pcm-optimized`
+(commit `a8708d6`). The earlier PCM version remains on `stable-pcm`.
 
 ```sh
 git pull
@@ -57,8 +57,54 @@ idf.py -p /dev/ttyUSB0 flash
 
 Regenerating sdkconfig applies the new project defaults and resets local
 build customizations. For an existing installation **do not erase flash**.
-The partition table and existing network and Bluetooth NVS data formats
-are unchanged. For first installation only, erase old flash if necessary.
+The first OTA-capable installation **requires USB flashing with idf.py flash**,
+not app-flash or an OTA upload: the partition table, bootloader and initial
+OTA metadata must be installed together. NVS (0x9000, 0x6000 bytes) and
+PHY (0xf000) are unchanged; do not erase flash if you want to keep settings.
+Inspect build/flash_args or flasher_args.json before flashing: expect
+bootloader at 0x1000, partition table at 0x8000, ota_data_initial.bin at
+0x10000 and application at 0x20000. The two app slots are 1984 KiB each
+(0x20000 and 0x210000). The IDF bootloader initializes blank OTA metadata
+and boots OTA 0. No extra factory app is needed.
+
+## Firmware Update (OTA)
+
+After the one-time USB migration, open the ESP's root page in Normal or
+Debug Mode. **Firmware Update** accepts only the application binary
+`build/esp_radio_transmitter.bin` from an OTA-capable build, not a full
+flash image, an unrelated project or the old single-slot version.
+The compatibility descriptor `ESP_RADIO_OTA_LAYOUT_1` is checked in
+the first image block. Only upload your trusted build artifacts.
+The version shown is the ESP-IDF application project version.
+
+Click Upload Firmware & Restart. The update task and its 4 KiB transfer
+buffer are allocated only for the request; the existing PCM buffer is
+released, RTP audio processing is disabled and the speaker is disconnected.
+The UDP task can still drain incoming packets until reboot. Stop the sender
+before updating if possible. No additional polling or permanent OTA task.
+The inactive app slot is erased/written incrementally. The SDK validates
+the image before changing the boot partition. A partial/invalid upload
+restarts the previous firmware. Do not remove power during an update.
+
+Rollback is enabled in the bootloader. After an OTA boot the firmware
+checks saved network connection, HTTP server, Bluetooth profile initialization
+and (if paired) UDP listener. It does not require the speaker to be powered
+on or the sender to be playing. With no saved network, a working setup AP
+is accepted. A failed check rejects the candidate; a reset before
+confirmation also causes bootloader rollback. This is a startup health
+check, not a guarantee of audio quality or protection from every later
+failure. NVS is not modified by OTA, and Normal/Debug preference is preserved.
+The root page shows the current version and slot so you can verify the reboot.
+
+For Play Media distribution, build and generate a full installation image:
+```sh
+idf.py build
+idf.py merge-bin -f raw --fill-flash-size 4MB -o esp-radio-full.bin
+```
+A full merged image is for a new ESP32 or deliberate clean installation
+at flash address 0x0; it erases Wi-Fi/Bluetooth settings. Use the plain
+application binary for OTA. No TLS or cryptographic publisher authentication
+is configured; the compatibility marker is not a signature. Trusted LAN only.
 
 Check the final configuration and build size:
 
@@ -134,16 +180,17 @@ and fresh Wi-Fi/Bluetooth pairing. The ESP-IDF build and hardware behavior
 must be validated on the target. Avoid using the Web interface during
 audio quality tests.
 
-Rollback to the tested PCM firmware:
+Return to the pre-OTA optimized firmware over USB (restores the original
+single-slot partition table; not an OTA operation):
 
 ```sh
 git fetch origin
-git switch --detach origin/stable-pcm
+git switch --detach origin/stable-pcm-optimized
 rm -f sdkconfig sdkconfig.old
 idf.py fullclean
 idf.py build
 idf.py -p /dev/ttyUSB0 flash
 ```
 
-Use `git switch main` to return to the optimized version, regenerate
+Use `git switch main` to return to the OTA version, regenerate
 sdkconfig and rebuild. Do not erase NVS.

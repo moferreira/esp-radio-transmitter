@@ -396,6 +396,25 @@ esp_err_t bluetooth_init(void)
     return ESP_OK;
 }
 
+bool bluetooth_ready(void)
+{
+    if (!lock) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool value = ready;
+    xSemaphoreGive(lock);
+    return value;
+}
+
+void bluetooth_pause_for_update(void)
+{
+    if (!lock) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    auto_connect = false;
+    atomic_store(&stream_output, false);
+    if (link == CONNECTED || link == CONNECTING) disconnect_peer();
+    xSemaphoreGive(lock);
+}
+
 bool bluetooth_has_saved_peer(void)
 {
     if (!lock) return false;

@@ -279,6 +279,30 @@ void stream_disable(void)
     portEXIT_CRITICAL(&mux);
 }
 
+void stream_release_for_update(void)
+{
+    /* Every ring read/write is protected by mux and checks enabled.
+     * Release the buffer outside the critical section. The RX task can
+     * still drain UDP, but cannot access the detached buffer. */
+    portENTER_CRITICAL(&mux);
+    enabled = active = false;
+    source_ip = 0;
+    clear_buffer();
+    uint8_t *old = ring;
+    ring = NULL;
+    capacity = 0;
+    portEXIT_CRITICAL(&mux);
+    free(old);
+}
+
+bool stream_is_listening(void)
+{
+    portENTER_CRITICAL(&mux);
+    bool value = enabled && listening;
+    portEXIT_CRITICAL(&mux);
+    return value;
+}
+
 bool stream_active(void)
 {
     portENTER_CRITICAL(&mux);
