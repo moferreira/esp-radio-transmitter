@@ -43,6 +43,7 @@ typedef enum { IDLE, CONNECTING, CONNECTED, DISCONNECTING } link_state_t;
 typedef enum { MEDIA_IDLE, MEDIA_STARTING, MEDIA_PLAYING, MEDIA_STOPPING } media_state_t;
 
 static SemaphoreHandle_t lock;
+static TaskHandle_t bluetooth_task_handle;
 static device_t devices[MAX_DEVICES];
 static size_t device_count;
 static peer_t saved, target;
@@ -249,8 +250,8 @@ static void gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
  * Fractional microseconds preserve the exact 44.1 kHz nominal clock. */
 static void send_audio(int64_t now)
 {
-    if (now < next_tx_us || !conn_handle || audio_mtu < SBC_FRAME_BYTES) return;
-    unsigned frames = audio_mtu / SBC_FRAME_BYTES;
+    if (now < next_tx_us || !conn_handle || audio_mtu <= SBC_FRAME_BYTES) return;
+    unsigned frames = (audio_mtu - 1) / SBC_FRAME_BYTES;
     if (frames > TX_GROUP_FRAMES) frames = TX_GROUP_FRAMES;
     unsigned bytes = frames * SBC_FRAME_BYTES;
     unsigned duration = frames * SBC_FRAME_SAMPLES * 1000000U + tx_fraction;
@@ -352,6 +353,7 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
                 stream_trim_startup();
                 tx_timestamp = tx_fraction = 0;
                 next_tx_us = esp_timer_get_time();
+                if (bluetooth_task_handle) xTaskNotifyGive(bluetooth_task_handle);
                 set_message("Playing network audio");
             } else {
                 media = MEDIA_IDLE;
@@ -397,7 +399,7 @@ static void bluetooth_task(void *arg)
             disconnect_peer();
             connect_at = now + CONNECT_US;
         }
-        if (link == CONNECTED && codec_ok && audio_mtu >= SBC_FRAME_BYTES &&
+        if (link == CONNECTED && codec_ok && audio_mtu > SBC_FRAME_BYTES &&
             media == MEDIA_IDLE && now >= next_media_attempt && stream_active()) start_media();
         if (media == MEDIA_PLAYING && !stream_active()) {
             if (esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND) == ESP_OK) {
@@ -446,10 +448,9 @@ esp_err_t bluetooth_init(void)
     TRY(esp_a2d_register_callback(a2dp_callback));
     TRY(esp_a2d_source_init());
 #undef TRY
-    TaskHandle_t task = NULL;
-    if (xTaskCreate(bluetooth_task, "bluetooth", 4096, NULL, 5, &task) != pdPASS)
+    if (xTaskCreate(bluetooth_task, "bluetooth", 4096, NULL, 5, &bluetooth_task_handle) != pdPASS)
         return ESP_ERR_NO_MEM;
-    stream_set_wakeup_task(task);
+    stream_set_wakeup_task(bluetooth_task_handle);
     return ESP_OK;
 }
 
