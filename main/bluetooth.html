@@ -39,6 +39,13 @@ Source IP: <strong id="source">—</strong><br>
 Buffer: <strong id="buffer">—</strong></p>
 <progress id="level" max="100" value="0" style="width:100%"></progress>
 <small id="stats"></small>
+<h3>Diagnostics</h3>
+<p>Wi-Fi RSSI: <strong id="rssi">—</strong><br>
+Free RAM: <strong id="heapFree">—</strong><br>
+Minimum free RAM since boot: <strong id="heapMin">—</strong><br>
+Largest free RAM block: <strong id="heapLargest">—</strong><br>
+PCM buffer capacity: <strong id="capacity">—</strong><br>
+Prefill target: <strong id="prefill">—</strong></p>
 <hr>
 <button id="factory" style="background:#a22d2d" disabled>Set Factory Defaults</button>
 <small>Erases Wi-Fi settings and Bluetooth pairing, then reboots into setup mode.</small>
@@ -91,6 +98,13 @@ async function refresh(){
       $('source').textContent=r.source_ip||'—';
       $('buffer').textContent=Math.round(r.buffer_percent)+'% ('+r.buffer_ms+' ms)';
       $('level').value=r.buffer_percent;
+      const bytes=v=>Number.isFinite(v)?v+' B ('+(v/1024).toFixed(1)+' KiB)':'—';
+      $('rssi').textContent=Number.isFinite(r.wifi_rssi)?r.wifi_rssi+' dBm':'—';
+      $('heapFree').textContent=bytes(r.heap_free);
+      $('heapMin').textContent=bytes(r.heap_min_free);
+      $('heapLargest').textContent=bytes(r.heap_largest_block);
+      $('capacity').textContent=bytes(r.buffer_bytes);
+      $('prefill').textContent=Number.isFinite(r.prefill_ms)?r.prefill_ms+' ms':'—';
       $('stats').textContent='Packets: '+r.packets+' | Lost: '+r.lost+' | Late: '+r.late+
         ' | Underruns: '+r.underruns+' | Dropped frames: '+r.overflow_frames+
         ' | Clock corrections: '+r.clock_corrections;

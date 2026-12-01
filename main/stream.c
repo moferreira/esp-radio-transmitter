@@ -11,6 +11,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "lwip/sockets.h"
 #include "lwip/ip4_addr.h"
 #include "stream.h"
@@ -212,9 +213,9 @@ static void receiver_task(void *arg)
 
 esp_err_t stream_init(void)
 {
-    /* Preserve internal RAM for Wi-Fi and Bluetooth. Prefer 48 KiB, with
-     * smaller fallbacks on boards with less free heap. */
-    const size_t sizes[] = {49152, 32768, 24576};
+    /* Reserve more internal RAM for the Bluetooth SBC encoder. The previous
+     * 48 KiB ring caused allocation failures during simultaneous playback. */
+    const size_t sizes[] = {24576, 16384};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
             sizes[i] + 32768) continue;
@@ -225,8 +226,8 @@ esp_err_t stream_init(void)
         ESP_LOGE(TAG, "Not enough internal RAM for RTP buffer");
         return ESP_ERR_NO_MEM;
     }
-    target_fill = BYTES_PER_SEC / 5; /* 200 ms */
-    if (target_fill > capacity * 7 / 10) target_fill = capacity * 7 / 10;
+    target_fill = BYTES_PER_SEC / 10; /* 100 ms */
+    if (target_fill > capacity * 3 / 4) target_fill = capacity * 3 / 4;
     target_fill &= ~(size_t)(FRAME_BYTES - 1);
     enabled = true;
     if (xTaskCreate(receiver_task, "rtp_rx", 5120, NULL, 6, NULL) != pdPASS) {
@@ -330,6 +331,7 @@ void stream_add_status(cJSON *root)
     cJSON_AddNumberToObject(s, "port", STREAM_PORT);
     cJSON_AddNumberToObject(s, "buffer_percent", cap ? 100.0 * fill / cap : 0);
     cJSON_AddNumberToObject(s, "buffer_ms", fill * 1000 / BYTES_PER_SEC);
+    cJSON_AddNumberToObject(s, "buffer_bytes", cap);
     cJSON_AddNumberToObject(s, "prefill_ms", target * 1000 / BYTES_PER_SEC);
     cJSON_AddNumberToObject(s, "packets", received);
     cJSON_AddNumberToObject(s, "lost", missed);
@@ -337,4 +339,17 @@ void stream_add_status(cJSON *root)
     cJSON_AddNumberToObject(s, "overflow_frames", dropped);
     cJSON_AddNumberToObject(s, "underruns", underruns);
     cJSON_AddNumberToObject(s, "clock_corrections", adjusted);
+
+    /* Match the internal byte-addressable memory needed by the BT encoder.
+     * The minimum free heap is a boot-time low-water mark, not a sample. */
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    cJSON_AddNumberToObject(s, "heap_free", heap_caps_get_free_size(caps));
+    cJSON_AddNumberToObject(s, "heap_min_free", heap_caps_get_minimum_free_size(caps));
+    cJSON_AddNumberToObject(s, "heap_largest_block", heap_caps_get_largest_free_block(caps));
+
+    wifi_ap_record_t ap_info = {0};
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK)
+        cJSON_AddNumberToObject(s, "wifi_rssi", ap_info.rssi);
+    else
+        cJSON_AddNullToObject(s, "wifi_rssi");
 }
