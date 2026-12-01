@@ -1,4 +1,4 @@
-/* RTP/UDP L16 stereo receiver; PCM ring buffer for the A2DP encoder. */
+/* RTP/UDP SBC receiver: fixed-size complete frames, no local codec. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -6,7 +6,6 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/time.h>
-
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
@@ -17,50 +16,39 @@
 #include "lwip/ip4_addr.h"
 #include "stream.h"
 
-#define FRAME_BYTES 4U
-#define BYTES_PER_SEC 176400U
 #define SOURCE_TIMEOUT_US 2000000LL
 #define MAX_PACKET 2048
 #define RTP_TASK_PRIORITY 16
-#define PAYLOAD_L16_STEREO 10
-#define CLOCK_SAMPLE_US 20000LL
-#define CLOCK_MAX_PPM 2500
-#define CLOCK_CREDIT_UNIT 1000000LL
-
-static const char *TAG = "stream";
+#define RTP_SBC_PT 96
+#define BYTES_PER_SEC (SBC_FRAME_BYTES * SBC_SAMPLE_RATE / SBC_FRAME_SAMPLES)
+#define STARTUP_KEEP_FRAMES 40U
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t *ring;
 static size_t capacity, read_pos, write_pos, used;
 static TaskHandle_t wakeup_task;
-static bool enabled, listening, active, started;
+static bool enabled, listening, active;
 static int64_t last_packet;
 static uint32_t source_ip, source_ssrc;
 static uint16_t source_port, next_seq;
 #if ENABLE_DIAGNOSTICS
+static uint32_t packets, lost, late, overflow, underflow, missing_frames;
 static bool starving;
-static uint32_t packets, lost, late, overflow, underflow, corrections;
-static uint32_t clock_dropped, clock_repeated, startup_overflow, missing_frames;
 #define DIAG(...) do { __VA_ARGS__; } while (0)
 #else
 #define DIAG(...) do { } while (0)
 #endif
-static int32_t average_q8, clock_ppm;
-static int64_t average_at, clock_credit;
 
-/* All buffer and source state is protected by mux. No allocation, network
- * calls, logging or blocking operations are performed inside the lock. */
-static void reset_clock(void)
-{
-    average_q8 = clock_ppm = 0;
-    average_at = clock_credit = 0;
-}
+/* 44.1 kHz stereo, 16 blocks, 8 subbands, loudness, bitpool 52.
+ * Encoded from zero PCM with FFmpeg's SBC encoder, 320 kbit/s. */
+static const uint8_t silence[SBC_FRAME_BYTES] = {
+    0x9c,0xb9,0x34,0x5d,0,0,0,0,0,0,0,0,
+    0x77,0x6d,0xb6,0xdd,0xdb,0x6d,0xb7,0x76,0xdb,0x6d,0xdd,0xb6,0xdb,0x77,0x6d,0xb6,0xdd,0xdb,0x6d,0xb7,0x76,0xdb,0x6d,0xdd,0xb6,0xdb,0x77,0x6d,0xb6,0xdd,0xdb,0x6d,0xb7,0x76,0xdb,0x6d,0xdd,0xb6,0xdb,0x77,0x6d,0xb6,0xdd,0xdb,0x6d,0xb7,0x76,0xdb,0x6d,0xdd,0xb6,0xdb,0x77,0x6d,0xb6,0xdd,0xdb,0x6d,0xb7,0x76,0xdb,0x6d,0xdd,0xb6,0xdb,0x77,0x6d,0xb6,0xdd,0xdb,0x6d,0xb7,0x76,0xdb,0x6d,0xdd,0xb6,0xdb,0x77,0x6d,0xb6,0xdd,0xdb,0x6d,0xb7,0x76,0xdb,0x6d,0xdd,0xb6,0xdb,0x77,0x6d,0xb6,0xdd,0xdb,0x6d,0xb7,0x76,0xdb,0x6d,0xdd,0xb6,0xdb
+};
 
 static void clear_buffer(void)
 {
     read_pos = write_pos = used = 0;
-    started = false;
     DIAG(starving = false);
-    reset_clock();
 }
 
 static void expire_source(int64_t now)
@@ -84,8 +72,7 @@ static void put_bytes(const uint8_t *data, size_t n)
     if (n > capacity - used) {
         size_t drop = n - (capacity - used);
         discard_bytes(drop);
-        DIAG(overflow += drop / FRAME_BYTES;
-             if (!started) startup_overflow += drop / FRAME_BYTES);
+        DIAG(overflow += drop / SBC_FRAME_BYTES);
     }
     size_t first = capacity - write_pos;
     if (first > n) first = n;
@@ -115,11 +102,10 @@ static uint32_t be32(const uint8_t *p)
            ((uint32_t)p[2] << 8) | p[3];
 }
 
-static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
+static void receive_packet(const uint8_t *p, size_t n, const struct sockaddr_in *from)
 {
-    /* RFC 3550 header, including CSRCs, extensions and padding. Static
-     * payload type 10 is 44.1 kHz, stereo, signed 16-bit network order. */
-    if (n < 12 || (p[0] >> 6) != 2 || (p[1] & 0x7f) != PAYLOAD_L16_STEREO) return;
+    /* Dynamic RTP PT 96 and A2DP SBC payload header; complete frames only. */
+    if (n < 13 || (p[0] >> 6) != 2 || (p[1] & 0x7f) != RTP_SBC_PT) return;
     size_t off = 12 + 4 * (p[0] & 15);
     if (off > n) return;
     if (p[0] & 0x10) {
@@ -133,15 +119,16 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
         if (!pad || pad > n - off) return;
         n -= pad;
     }
-    size_t bytes = n - off;
-    if (!bytes || bytes % FRAME_BYTES) return;
+    if (off >= n) return;
+    unsigned frames = p[off++];
+    if (!frames || frames > 15 || n - off != frames * SBC_FRAME_BYTES) return;
+    for (unsigned i = 0; i < frames; ++i) {
+        const uint8_t *frame = p + off + i * SBC_FRAME_BYTES;
+        if (frame[0] != 0x9c || frame[1] != SBC_FRAME_HEADER ||
+            frame[2] != SBC_BITPOOL) return;
+    }
     uint16_t seq = be16(p + 2);
     uint32_t ssrc = be32(p + 8);
-    /* Convert network byte order to the ESP32's little-endian PCM. */
-    for (size_t i = off; i < n; i += 2) {
-        uint8_t t = p[i]; p[i] = p[i + 1]; p[i + 1] = t;
-    }
-
     int64_t now = esp_timer_get_time();
     bool first_packet = false;
     portENTER_CRITICAL(&mux);
@@ -155,17 +142,13 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
         next_seq = seq;
         first_packet = true;
         clear_buffer();
-        DIAG(packets = lost = late = overflow = underflow = corrections = 0;
-             clock_dropped = clock_repeated = startup_overflow = missing_frames = 0);
+        DIAG(packets = lost = late = overflow = underflow = missing_frames = 0);
     } else if (source_ip != from->sin_addr.s_addr ||
                source_port != from->sin_port || source_ssrc != ssrc) goto done;
-
     int16_t seq_delta = (int16_t)(seq - next_seq);
     if (seq_delta < 0) { DIAG(++late); goto done; }
     DIAG(lost += (uint16_t)seq_delta);
-    /* Experiment: ignore RTP timestamps, preserving all queued audio.
-     * Sequence numbers are still used for loss and duplicate/late detection. */
-    put_bytes(p + off, bytes);
+    put_bytes(p + off, n - off);
     next_seq = seq + 1;
     last_packet = now;
     DIAG(++packets);
@@ -199,7 +182,7 @@ static void receiver_task(void *arg)
         portENTER_CRITICAL(&mux);
         listening = true;
         portEXIT_CRITICAL(&mux);
-        ESP_LOGI(TAG, "Listening on UDP %u (RTP L16 PT 10)", STREAM_PORT);
+        ESP_LOGI(TAG, "Listening on UDP %u (RTP SBC PT 96)", STREAM_PORT);
         for (;;) {
             struct sockaddr_in from = {0};
             socklen_t fromlen = sizeof(from);
@@ -227,21 +210,17 @@ static void receiver_task(void *arg)
 
 esp_err_t stream_init(void)
 {
-    /* Reserve more internal RAM for the Bluetooth SBC encoder. The previous
-     * 48 KiB ring caused allocation failures during simultaneous playback. */
-    const size_t sizes[] = {40960, 32768, 24576, 16384};
+    /* Encoded audio needs far less RAM than PCM. Keep space for BT queues. */
+    const size_t sizes[] = {24576, 16384, 8192};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        size_t size = sizes[i] / SBC_FRAME_BYTES * SBC_FRAME_BYTES;
         if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
-            sizes[i] + 32768) continue;
-        ring = heap_caps_malloc(sizes[i], MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        if (ring) { capacity = sizes[i]; break; }
+            size + 32768) continue;
+        ring = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (ring) { capacity = size; break; }
     }
-    if (!ring) {
-        ESP_LOGE(TAG, "Not enough internal RAM for RTP buffer");
-        return ESP_ERR_NO_MEM;
-    }
+    if (!ring) return ESP_ERR_NO_MEM;
     enabled = true;
-    /* Drain the UDP mailbox promptly when the Wi-Fi driver delivers bursts. */
     if (xTaskCreate(receiver_task, "rtp_rx", 5120, NULL, RTP_TASK_PRIORITY, NULL) != pdPASS) {
         free(ring);
         ring = NULL;
@@ -249,9 +228,6 @@ esp_err_t stream_init(void)
         enabled = false;
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "RTP task priority: %d; UDP mailbox: %d",
-             RTP_TASK_PRIORITY, CONFIG_LWIP_UDP_RECVMBOX_SIZE);
-    ESP_LOGI(TAG, "PCM buffer: %u bytes; no prefill", (unsigned)capacity);
     return ESP_OK;
 }
 
@@ -278,86 +254,31 @@ void stream_set_wakeup_task(TaskHandle_t task)
     wakeup_task = task;
 }
 
-/* Estimate long-term buffer occupancy, not individual RTP packet arrivals.
- * The steady-state target is half the ring, leaving room for Wi-Fi bursts.
- * No prefill gate. Q8 smoothing uses about 0.6-1 s of history.
- * A fractional frame budget bounds corrections by PCM frames, rather than
- * by the number or size of Bluetooth encoder callbacks. */
-static void update_clock(int64_t now, size_t n)
+void stream_trim_startup(void)
 {
-    if (now - average_at >= CLOCK_SAMPLE_US) {
-        int32_t sample_q8 = (int32_t)((used - n / 2) * 256);
-        average_q8 += (sample_q8 - average_q8) / 32;
-        average_at = now;
-
-        int32_t error = average_q8 / 256 - (int32_t)(capacity / 2);
-        int32_t band = (int32_t)(capacity / 16);
-        if (error > band) error -= band;
-        else if (error < -band) error += band;
-        else error = 0;
-        int32_t rate = error * CLOCK_MAX_PPM / (int32_t)(capacity / 4);
-        if (rate > CLOCK_MAX_PPM) rate = CLOCK_MAX_PPM;
-        if (rate < -CLOCK_MAX_PPM) rate = -CLOCK_MAX_PPM;
-        if (!rate || (rate > 0 && clock_credit < 0) ||
-            (rate < 0 && clock_credit > 0)) clock_credit = 0;
-        clock_ppm = rate;
+    portENTER_CRITICAL(&mux);
+    size_t keep = STARTUP_KEEP_FRAMES * SBC_FRAME_BYTES;
+    if (used > keep) {
+        DIAG(overflow += (used - keep) / SBC_FRAME_BYTES);
+        discard_bytes(used - keep);
     }
-    clock_credit += (int64_t)(n / FRAME_BYTES) * clock_ppm;
+    portEXIT_CRITICAL(&mux);
 }
 
-size_t stream_read(uint8_t *dst, size_t len)
+void stream_read_sbc(uint8_t *dst, size_t frames)
 {
-    size_t n = len & ~(size_t)(FRAME_BYTES - 1);
-    if (!n) return 0;
-    /* The caller has already zero-filled the entire requested buffer. */
-    int64_t now = esp_timer_get_time();
+    size_t bytes = frames * SBC_FRAME_BYTES;
     portENTER_CRITICAL(&mux);
-    expire_source(now);
-    if (!enabled || !active) goto silence;
-    if (!started) {
-        started = true;
-        size_t initial = used > n / 2 ? used - n / 2 : 0;
-        average_q8 = (int32_t)(initial * 256);
-        average_at = now;
-        clock_credit = 0;
-        clock_ppm = 0;
-    }
-    if (used < n) {
-        /* Use every available complete frame; only the missing tail is silent.
-         * Resume immediately on the next callback, without rebuffering. */
-        size_t available = used;
-        DIAG(if (!starving) ++underflow;
-             starving = true;
-             missing_frames += (n - available) / FRAME_BYTES);
-        if (available) take_bytes(dst, available);
-        clock_credit = 0;
-        portEXIT_CRITICAL(&mux);
-        return available;
-    }
-    DIAG(starving = false);
-    update_clock(now, n);
-    if (clock_credit >= CLOCK_CREDIT_UNIT && used >= n + FRAME_BYTES) {
-        discard_bytes(FRAME_BYTES);
-        clock_credit -= CLOCK_CREDIT_UNIT;
-        DIAG(++corrections; ++clock_dropped);
-    } else if (clock_credit <= -CLOCK_CREDIT_UNIT && n >= 2 * FRAME_BYTES) {
-        take_bytes(dst, n - FRAME_BYTES);
-        memcpy(dst + n - FRAME_BYTES, dst + n - 2 * FRAME_BYTES, FRAME_BYTES);
-        clock_credit += CLOCK_CREDIT_UNIT;
-        DIAG(++corrections; ++clock_repeated);
-        if (clock_credit < -CLOCK_CREDIT_UNIT) clock_credit = -CLOCK_CREDIT_UNIT;
-        portEXIT_CRITICAL(&mux);
-        return n;
-    }
-    /* Do not accumulate a large correction debt during bursts or stalls. */
-    if (clock_credit > CLOCK_CREDIT_UNIT) clock_credit = CLOCK_CREDIT_UNIT;
-    if (clock_credit < -CLOCK_CREDIT_UNIT) clock_credit = -CLOCK_CREDIT_UNIT;
-    take_bytes(dst, n);
+    size_t available = used < bytes ? used : bytes;
+    if (available) take_bytes(dst, available);
+    DIAG(if (available < bytes) {
+        if (!starving) ++underflow;
+        starving = true;
+        missing_frames += (bytes - available) / SBC_FRAME_BYTES;
+    } else starving = false);
     portEXIT_CRITICAL(&mux);
-    return n;
-silence:
-    portEXIT_CRITICAL(&mux);
-    return 0;
+    for (size_t pos = available; pos < bytes; pos += SBC_FRAME_BYTES)
+        memcpy(dst + pos, silence, SBC_FRAME_BYTES);
 }
 
 void stream_add_status(cJSON *root)
@@ -366,11 +287,8 @@ void stream_add_status(cJSON *root)
     uint32_t ip;
     size_t cap;
 #if ENABLE_DIAGNOSTICS
-    uint32_t received, missed, reordered, dropped, underruns, adjusted;
+    uint32_t received, missed, reordered, dropped, underruns, missing;
     size_t fill;
-    uint32_t clock_drop, clock_repeat, startup_drop, average, missing;
-    int32_t ppm;
-    bool is_started;
 #endif
     portENTER_CRITICAL(&mux);
     expire_source(esp_timer_get_time());
@@ -379,11 +297,7 @@ void stream_add_status(cJSON *root)
 #if ENABLE_DIAGNOSTICS
     fill = used;
     received = packets; missed = lost; reordered = late;
-    dropped = overflow; underruns = underflow; adjusted = corrections;
-    clock_drop = clock_dropped; clock_repeat = clock_repeated;
-    startup_drop = startup_overflow; missing = missing_frames;
-    average = (uint32_t)(average_q8 / 256);
-    ppm = clock_ppm; is_started = started;
+    dropped = overflow; underruns = underflow; missing = missing_frames;
 #endif
     portEXIT_CRITICAL(&mux);
 
@@ -397,6 +311,8 @@ void stream_add_status(cJSON *root)
     cJSON_AddStringToObject(s, "source_ip", address);
     cJSON_AddNumberToObject(s, "port", STREAM_PORT);
     cJSON_AddNumberToObject(s, "buffer_bytes", cap);
+    cJSON_AddNumberToObject(s, "capacity_ms", cap * 1000 / BYTES_PER_SEC);
+    cJSON_AddStringToObject(s, "codec", "SBC 44.1 kHz stereo");
     cJSON_AddBoolToObject(s, "diagnostics", ENABLE_DIAGNOSTICS);
 #if ENABLE_DIAGNOSTICS
     cJSON_AddNumberToObject(s, "buffer_percent", cap ? 100.0 * fill / cap : 0);
@@ -407,17 +323,7 @@ void stream_add_status(cJSON *root)
     cJSON_AddNumberToObject(s, "late", reordered);
     cJSON_AddNumberToObject(s, "overflow_frames", dropped);
     cJSON_AddNumberToObject(s, "underruns", underruns);
-    cJSON_AddNumberToObject(s, "clock_corrections", adjusted);
-    cJSON_AddNumberToObject(s, "clock_dropped", clock_drop);
-    cJSON_AddNumberToObject(s, "clock_repeated", clock_repeat);
-    cJSON_AddNumberToObject(s, "startup_overflow_frames", startup_drop);
     cJSON_AddNumberToObject(s, "missing_frames", missing);
-    cJSON_AddNumberToObject(s, "clock_ppm", ppm);
-    cJSON_AddNumberToObject(s, "clock_target_ms", cap * 500 / BYTES_PER_SEC);
-    if (is_started)
-        cJSON_AddNumberToObject(s, "average_buffer_ms", average * 1000 / BYTES_PER_SEC);
-    else
-        cJSON_AddNullToObject(s, "average_buffer_ms");
 
     /* Match the internal byte-addressable memory needed by the BT encoder.
      * The minimum free heap is a boot-time low-water mark, not a sample. */

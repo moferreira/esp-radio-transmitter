@@ -3,7 +3,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <stdatomic.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -18,6 +17,11 @@
 #include "cJSON.h"
 #include "bluetooth.h"
 #include "stream.h"
+
+#if !CONFIG_BT_A2DP_USE_EXTERNAL_CODEC
+#error "Regenerate sdkconfig with CONFIG_BT_A2DP_USE_EXTERNAL_CODEC=y"
+#endif
+#define TX_GROUP_FRAMES 4U
 
 #define MAX_DEVICES 24
 #define NAME_SIZE 249
@@ -47,7 +51,12 @@ static link_state_t link;
 static media_state_t media;
 static int64_t retry_at, connect_at, media_deadline;
 static char message[128] = "Initializing Bluetooth";
-static atomic_bool stream_output;
+static bool codec_ok;
+static esp_a2d_conn_hdl_t conn_handle;
+static uint16_t audio_mtu;
+static uint32_t tx_timestamp;
+static int64_t next_tx_us;
+static uint32_t tx_fraction;
 static int64_t next_media_attempt;
 
 static bool has_peer(const peer_t *p)
@@ -112,6 +121,8 @@ static esp_err_t connect_peer(const peer_t *peer)
     if (!ready || scanning || link != IDLE || forget_pending || !has_peer(peer))
         return ESP_ERR_INVALID_STATE;
     target = *peer;
+    codec_ok = false;
+    conn_handle = audio_mtu = 0;
     link = CONNECTING;
     connect_at = esp_timer_get_time() + CONNECT_US;
     esp_err_t err = esp_a2d_source_connect(target.mac);
@@ -126,7 +137,6 @@ static esp_err_t connect_peer(const peer_t *peer)
 static esp_err_t disconnect_peer(void)
 {
     if (link != CONNECTED && link != CONNECTING) return ESP_ERR_INVALID_STATE;
-    atomic_store(&stream_output, false);
     esp_err_t err = esp_a2d_source_disconnect(target.mac);
     if (err == ESP_OK) {
         link = DISCONNECTING;
@@ -235,13 +245,29 @@ static void gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
     xSemaphoreGive(lock);
 }
 
-/* Internal SBC encoder requests signed 16-bit stereo PCM. */
-static int32_t audio_callback(uint8_t *data, int32_t len)
+/* Caller holds lock. Pace complete encoded frames in the Bluetooth task.
+ * Fractional microseconds preserve the exact 44.1 kHz nominal clock. */
+static void send_audio(int64_t now)
 {
-    if (!data || len <= 0) return 0;
-    memset(data, 0, len);
-    if (atomic_load(&stream_output)) stream_read(data, len);
-    return len;
+    if (now < next_tx_us || !conn_handle || audio_mtu < SBC_FRAME_BYTES) return;
+    unsigned frames = audio_mtu / SBC_FRAME_BYTES;
+    if (frames > TX_GROUP_FRAMES) frames = TX_GROUP_FRAMES;
+    unsigned bytes = frames * SBC_FRAME_BYTES;
+    unsigned duration = frames * SBC_FRAME_SAMPLES * 1000000U + tx_fraction;
+    unsigned step = duration / SBC_SAMPLE_RATE;
+    tx_fraction = duration % SBC_SAMPLE_RATE;
+    /* Do not flood the BT queue after a task stall. */
+    if (now - next_tx_us > 30000) next_tx_us = now;
+    next_tx_us += step;
+    esp_a2d_audio_buff_t *buf = esp_a2d_audio_buff_alloc(bytes);
+    if (!buf) return;
+    stream_read_sbc(buf->data, frames);
+    buf->number_frame = frames;
+    buf->data_len = bytes;
+    buf->timestamp = tx_timestamp;
+    tx_timestamp += frames * SBC_FRAME_SAMPLES;
+    if (esp_a2d_source_audio_data_send(conn_handle, buf) != ESP_OK)
+        esp_a2d_audio_buff_free(buf);
 }
 
 static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
@@ -249,9 +275,43 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
     xSemaphoreTake(lock, portMAX_DELAY);
     switch (event) {
     case ESP_A2D_PROF_STATE_EVT:
-        ready = p->a2d_prof_stat.init_state == ESP_A2D_INIT_SUCCESS;
-        set_message(ready ? "Bluetooth ready" : "A2DP initialization failed");
+        ready = false;
+        if (p->a2d_prof_stat.init_state == ESP_A2D_INIT_SUCCESS) {
+            /* Advertise exactly the frame format supplied by the PC. */
+            esp_a2d_mcc_t mcc = {
+                .type = ESP_A2D_MCT_SBC,
+                .cie.sbc_info = {
+                    .samp_freq = ESP_A2D_SBC_CIE_SF_44K,
+                    .ch_mode = ESP_A2D_SBC_CIE_CH_MODE_STEREO,
+                    .block_len = ESP_A2D_SBC_CIE_BLOCK_LEN_16,
+                    .num_subbands = ESP_A2D_SBC_CIE_NUM_SUBBANDS_8,
+                    .alloc_mthd = ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS,
+                    .min_bitpool = 2,
+                    .max_bitpool = SBC_BITPOOL
+                }
+            };
+            esp_err_t err = esp_a2d_source_register_stream_endpoint(0, &mcc);
+            if (err != ESP_OK) set_error("SBC endpoint registration failed", err);
+        } else set_message("A2DP initialization failed");
         break;
+    case ESP_A2D_SEP_REG_STATE_EVT:
+        ready = p->a2d_sep_reg_stat.reg_state == ESP_A2D_SEP_REG_SUCCESS;
+        set_message(ready ? "Bluetooth ready (external SBC)" : "SBC endpoint registration failed");
+        break;
+    case ESP_A2D_AUDIO_CFG_EVT: {
+        const esp_a2d_mcc_t *m = &p->audio_cfg.mcc;
+        if (!same_mac(p->audio_cfg.remote_bda, target.mac)) break;
+        codec_ok = m->type == ESP_A2D_MCT_SBC &&
+            m->cie.sbc_info.samp_freq == ESP_A2D_SBC_CIE_SF_44K &&
+            m->cie.sbc_info.ch_mode == ESP_A2D_SBC_CIE_CH_MODE_STEREO &&
+            m->cie.sbc_info.block_len == ESP_A2D_SBC_CIE_BLOCK_LEN_16 &&
+            m->cie.sbc_info.num_subbands == ESP_A2D_SBC_CIE_NUM_SUBBANDS_8 &&
+            m->cie.sbc_info.alloc_mthd == ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS &&
+            m->cie.sbc_info.min_bitpool <= SBC_BITPOOL &&
+            m->cie.sbc_info.max_bitpool >= SBC_BITPOOL;
+        set_message(codec_ok ? "SBC configuration accepted" : "Incompatible SBC configuration");
+        break;
+    }
     case ESP_A2D_CONNECTION_STATE_EVT:
         if (!same_mac(p->conn_stat.remote_bda, target.mac)) {
             if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED)
@@ -264,6 +324,8 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
                 break;
             }
             link = CONNECTED;
+            conn_handle = p->conn_stat.conn_hdl;
+            audio_mtu = p->conn_stat.audio_mtu;
             auto_connect = true;
             if (memcmp(&saved, &target, sizeof(saved)) != 0) {
                 esp_err_t err = persist(&target);
@@ -272,8 +334,9 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
                 else set_message("Connected and saved");
             } else set_message("Connected");
         } else if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
-            atomic_store(&stream_output, false);
             media = MEDIA_IDLE;
+            codec_ok = false;
+            conn_handle = audio_mtu = 0;
             link = IDLE;
             retry_at = esp_timer_get_time() + RETRY_US;
             set_message("Disconnected");
@@ -286,7 +349,9 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
         if (p->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START && media == MEDIA_STARTING) {
             if (ok) {
                 media = MEDIA_PLAYING;
-                atomic_store(&stream_output, true);
+                stream_trim_startup();
+                tx_timestamp = tx_fraction = 0;
+                next_tx_us = esp_timer_get_time();
                 set_message("Playing network audio");
             } else {
                 media = MEDIA_IDLE;
@@ -320,10 +385,10 @@ static esp_err_t start_media(void)
 
 static void bluetooth_task(void *arg)
 {
+    TickType_t wait_ticks = pdMS_TO_TICKS(250);
     for (;;) {
-        /* Wake immediately on the first RTP packet; retain the timeout only
-         * for reconnect, retries and idle-stream housekeeping. */
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+        /* While playing, service the encoded audio clock every RTOS tick. */
+        ulTaskNotifyTake(pdTRUE, wait_ticks);
         xSemaphoreTake(lock, portMAX_DELAY);
         int64_t now = esp_timer_get_time();
         if (ready && !scanning && !forget_pending && auto_connect && link == IDLE &&
@@ -332,10 +397,9 @@ static void bluetooth_task(void *arg)
             disconnect_peer();
             connect_at = now + CONNECT_US;
         }
-        if (link == CONNECTED && media == MEDIA_IDLE && now >= next_media_attempt &&
-            stream_active()) start_media();
+        if (link == CONNECTED && codec_ok && audio_mtu >= SBC_FRAME_BYTES &&
+            media == MEDIA_IDLE && now >= next_media_attempt && stream_active()) start_media();
         if (media == MEDIA_PLAYING && !stream_active()) {
-            atomic_store(&stream_output, false);
             if (esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND) == ESP_OK) {
                 media = MEDIA_STOPPING;
                 media_deadline = now + RETRY_US;
@@ -345,11 +409,16 @@ static void bluetooth_task(void *arg)
             }
         } else if ((media == MEDIA_STARTING || media == MEDIA_STOPPING) &&
                    now >= media_deadline) {
-            atomic_store(&stream_output, false);
             media = MEDIA_IDLE;
             next_media_attempt = now + 2000000;
             set_message("Audio command timed out");
         }
+        if (link == CONNECTED && media == MEDIA_PLAYING && codec_ok) {
+            send_audio(now);
+            /* One extra group is enough to absorb tick quantization. */
+            send_audio(now);
+            wait_ticks = 1;
+        } else wait_ticks = pdMS_TO_TICKS(250);
         xSemaphoreGive(lock);
     }
 }
@@ -376,7 +445,6 @@ esp_err_t bluetooth_init(void)
     TRY(esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE));
     TRY(esp_a2d_register_callback(a2dp_callback));
     TRY(esp_a2d_source_init());
-    TRY(esp_a2d_source_register_data_callback(audio_callback));
 #undef TRY
     TaskHandle_t task = NULL;
     if (xTaskCreate(bluetooth_task, "bluetooth", 4096, NULL, 5, &task) != pdPASS)
@@ -412,6 +480,8 @@ esp_err_t bluetooth_status_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "forgetting", forget_pending);
     cJSON_AddBoolToObject(root, "auto_connect", auto_connect);
     cJSON_AddBoolToObject(root, "playing", media == MEDIA_PLAYING);
+    cJSON_AddBoolToObject(root, "codec_ok", codec_ok);
+    cJSON_AddNumberToObject(root, "audio_mtu", audio_mtu);
     const char *states[] = {"disconnected", "connecting", "connected", "disconnecting"};
     cJSON_AddStringToObject(root, "state", states[link]);
     cJSON_AddStringToObject(root, "message", message);

@@ -36,7 +36,8 @@ small{display:block;color:#555;margin-top:8px}
 <p id="stream">Loading...</p>
 <p>Listening Port: <strong>5004 / UDP</strong><br>
 Source IP: <strong id="source">—</strong><br>
-PCM buffer capacity: <strong id="capacity">—</strong></p>
+SBC buffer capacity: <strong id="capacity">—</strong><br>
+Codec: <strong id="codec">—</strong></p>
 <section id="diagnostics" hidden>
 <p>Buffer: <strong id="buffer">—</strong></p>
 <progress id="level" max="100" value="0" style="width:100%"></progress>
@@ -104,7 +105,8 @@ async function refresh(){
     if(r){
       $('stream').textContent=!r.available?'Unavailable':state.playing?'Receiving / Playing':r.receiving?'Receiving / Buffering or waiting for Bluetooth':'Idle';
       $('source').textContent=r.source_ip||'—';
-      $('capacity').textContent=Number.isFinite(r.buffer_bytes)?(r.buffer_bytes/1024).toFixed(0)+' KiB':'—';
+      $('capacity').textContent=Number.isFinite(r.buffer_bytes)?(r.buffer_bytes/1024).toFixed(1)+' KiB ('+r.capacity_ms+' ms)':'—';
+      $('codec').textContent=(r.codec||'SBC')+(state.state==='connected'?(state.codec_ok?' / negotiated':' / incompatible or pending'):'');
       $('diagnostics').hidden=!r.diagnostics;
       if(r.diagnostics){
       $('buffer').textContent=Math.round(r.buffer_percent)+'% ('+r.buffer_ms+' ms)';
@@ -117,16 +119,10 @@ async function refresh(){
       $('heapFree').textContent=bytes(r.heap_free);
       $('heapMin').textContent=bytes(r.heap_min_free);
       $('heapLargest').textContent=bytes(r.heap_largest_block);
-      $('capacity').textContent=bytes(r.buffer_bytes);
       $('prefill').textContent=r.prefill_ms===0?'Disabled':Number.isFinite(r.prefill_ms)?r.prefill_ms+' ms':'—';
       $('stats').textContent='Packets: '+r.packets+' | Lost: '+r.lost+' | Late: '+r.late+
-        ' | Underruns: '+r.underruns+' | Dropped frames: '+r.overflow_frames+
-        ' | Clock corrections: '+r.clock_corrections;
-      $('clockStats').textContent='Average buffer: '+(r.average_buffer_ms==null?'—':r.average_buffer_ms+' ms')+
-        ' | Target: '+r.clock_target_ms+' ms | Clock adjustment: '+r.clock_ppm+' ppm'+
-        ' | Clock drops: '+r.clock_dropped+' | Repeats: '+r.clock_repeated+
-        ' | Startup overflow: '+r.startup_overflow_frames+
-        ' | Missing audio frames: '+r.missing_frames;
+        ' | Underruns: '+r.underruns+' | Dropped SBC frames: '+r.overflow_frames;
+      $('clockStats').textContent='Missing SBC frames: '+r.missing_frames;
       }
     }
   }catch(e){state=null;$('status').textContent=e.message;}
