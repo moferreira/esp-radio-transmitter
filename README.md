@@ -1,10 +1,10 @@
 # ESP Radio Transmitter
 
-An ESP32 Wi-Fi to Bluetooth Classic A2DP audio bridge. The experimental SBC mode encodes audio on the host, not on the ESP32.
+An ESP32 Wi-Fi to Bluetooth Classic A2DP audio bridge for audio streams from a local server such as VLC.
 
-## Phase 4 - Encoded SBC bridge
+## Phase 3 - RTP audio bridge
 
-This version implements Wi-Fi provisioning, Bluetooth Classic pairing and RTP/UDP reception of externally encoded SBC. The tested PCM version is preserved on branch stable-pcm (fedd1ad).
+This version implements Wi-Fi provisioning, Bluetooth Classic pairing and RTP/UDP L16 audio reception.
 
 - Original dual-core ESP32, 4 MB flash, 240 MHz, ESP-IDF 5.5.x.
 - Native C, no Arduino, no external libraries, no PSRAM dependency.
@@ -62,71 +62,49 @@ idf.py build
 idf.py -p /dev/ttyUSB0 flash monitor
 ```
 
-## Send audio from Ubuntu
+## Send audio from VLC on Ubuntu
 
-Install FFmpeg if needed:
+The ESP32 listens for unicast RTP/UDP on port 5004. Use signed 16-bit big-endian stereo PCM (RTP L16 static payload type 10), 44100 Hz. Do not select MPEG-TS encapsulation. The ESP32 converts samples to little-endian PCM for the Bluetooth SBC encoder.
 
-```sh
-sudo apt install ffmpeg
-```
-
-Run the supplied sender (Python 3 standard library only):
+Replace the destination address and file name with your own:
 
 ```sh
-python3 send_sbc.py "https://stream-icy.bauermedia.pt/comercial.aac" 192.168.1.104
-# Or a local audio file:
-python3 send_sbc.py "/path/to/music.mp3" 192.168.1.104
+cvlc --no-video "/path/to/music.mp3" \
+  --sout '#transcode{acodec=s16b,samplerate=44100,channels=2}:rtp{dst=192.168.1.104,port=5004}' \
+  vlc://quit
 ```
 
-The sender encodes fixed SBC frames using FFmpeg: 44.1 kHz, stereo, 16 blocks,
-8 subbands, loudness allocation, bitpool 52 (116 bytes per frame, about
-320 kbit/s). It checks the generated frame format and paces RTP/UDP PT 96
-packets with the SBC media payload header. Port 5004 is unchanged. The old
-VLC L16 command is not compatible with this firmware.
+For an independent sender test (FFmpeg, if installed):
 
-The ESP advertises this SBC format and checks the negotiated codec and MTU
-before starting A2DP. It sends already-encoded frames via the ESP-IDF 5.5
-external-codec API, with sample timestamps and nominal sample-rate pacing.
-The SBC ring targets 24 KiB rounded down to whole frames (about 612 ms),
-with 16 and 8 KiB fallbacks. At startup only recent buffered frames are kept;
-missing frames are replaced with a pre-encoded SBC silence frame. There is
-no PCM conversion, local SBC encoding or adaptive PCM clock correction.
-Long-running clock drift and speaker interoperability need hardware testing.
-Only one sender IP/port/SSRC is accepted until two seconds of inactivity.
+```sh
+ffmpeg -re -i "/path/to/music.mp3" -vn -ac 2 -ar 44100 -c:a pcm_s16be -f rtp -payload_type 10 rtp://192.168.1.104:5004
+```
 
-The UDP mailbox remains 16; RTP task priority remains 16. Logs and automatic
-web polling remain off. ENABLE_DIAGNOSTICS in main/stream.h controls optional
-counters and on-demand heap/Wi-Fi status. Manual web status includes actual
-SBC buffer capacity and codec compatibility.
+The source can also be a radio URL. Keep the speaker paired and connected. The receiver wakes the Bluetooth task on the first valid RTP packet and requests A2DP START directly, without a buffer prefill or a separate source-readiness query and suspends media after two seconds without valid RTP from the active source. Only one sender (IP, UDP source port and SSRC) is accepted at a time. Stop it and wait two seconds before switching senders.
 
-## Updating from PCM
+The PCM ring buffer targets 40 KiB (32, 24 and 16 KiB fallbacks), without prefill. The 40 KiB ring holds approximately 232 ms of stereo PCM, with a half-full steady-state target of about 116 ms. Allocation retains a 32 KiB free-heap check for the Wi-Fi and Bluetooth stacks; this is not a guarantee of runtime heap availability. Wi-Fi scans all channels when connecting and prefers the strongest eligible AP advertising the configured SSID. This is not continuous roaming. RTP timestamps are ignored: no silence insertion or buffer flush is triggered by timestamp gaps. Sequence numbers are still used to discard late or duplicate packets, but loss counting is compiled out by default. During underruns, available PCM is played and only the missing portion is zero-filled, with no rebuffering delay. Clock drift correction uses smoothed buffer occupancy and a frame-based correction budget capped at 2500 ppm. RTP has no authentication; use a trusted LAN.
 
-The external codec is an ESP-IDF build-time option, so regenerate sdkconfig:
+The UDP receive mailbox is configured for 16 datagrams and the RTP receiver task runs at FreeRTOS priority 16. The status page uses manual snapshots only, with no periodic polling. The web interface is for pairing and factory reset; close it during playback. Set ENABLE_DIAGNOSTICS to 1 in main/stream.h and rebuild to restore RTP counters, heap and Wi-Fi diagnostics on manual refresh. By default these counters and diagnostic queries are compiled out; basic link and stream status and actual PCM buffer capacity remain available.
+
+## Updating an existing installation
 
 ```sh
 git pull
+# Regenerate sdkconfig to apply the new UDP mailbox default.
 rm -f sdkconfig sdkconfig.old
 idf.py build
-grep '^CONFIG_BT_A2DP_USE_EXTERNAL_CODEC=' sdkconfig
-idf.py -p /dev/ttyUSB0 flash
+grep '^CONFIG_LWIP_UDP_RECVMBOX_SIZE=' sdkconfig
+idf.py -p /dev/ttyUSB0 flash monitor
 ```
 
-Expected setting: CONFIG_BT_A2DP_USE_EXTERNAL_CODEC=y. Do not erase flash.
-The NVS partition, Wi-Fi settings, Bluetooth pairing format and factory reset
-behavior are unchanged. Existing custom sdkconfig settings may need reapplying.
+The expected mailbox setting is 16. Removing sdkconfig also resets any other local build customizations to the project defaults. Do not erase flash. The existing network and Bluetooth configuration are preserved unless you select Set Factory Defaults.
 
-To return to the tested PCM firmware:
+## Temporary quiet-playback experiment
 
-```sh
-git fetch origin
-git switch --detach origin/stable-pcm
-rm -f sdkconfig sdkconfig.old
-idf.py build
-idf.py -p /dev/ttyUSB0 flash
-```
+Application and second-stage bootloader logs are disabled in sdkconfig.defaults, and the UART console is disabled. The ESP32 ROM can still emit startup messages before the firmware takes control. This audio-focused experiment removes the local test tone, disables diagnostic counters by default, and increases the PCM ring target to 40 KiB. UDP mailbox, task priorities, clock correction algorithm, and stream format remain unchanged. Close previously opened status pages before testing, as older copies can still poll the ESP. The preceding 32 KiB experimental firmware is available at commit ed2944d.
 
-Return to the experimental SBC branch with git switch main and regenerate
-sdkconfig again. Both versions use the same persistent configuration.
+## Planned validation
 
-RTP and HTTP are unauthenticated; use a trusted LAN. SBC remains lossy;
-the host now performs the single SBC encode previously done by the ESP.
+- VLC interoperability and packet format.
+- Long-running Wi-Fi/Bluetooth coexistence, memory use and audio stability.
+
