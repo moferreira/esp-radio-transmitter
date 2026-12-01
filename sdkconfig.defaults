@@ -12,3 +12,6 @@ CONFIG_BT_A2DP_ENABLE=y
 # CONFIG_BT_BLE_ENABLED is not set
 # CONFIG_BT_A2DP_USE_EXTERNAL_CODEC is not set
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+
+# Allow UDP reception bursts while Wi-Fi and Bluetooth share the radio.
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=24

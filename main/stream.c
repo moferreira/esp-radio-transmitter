@@ -21,6 +21,7 @@
 #define BYTES_PER_SEC 176400U
 #define SOURCE_TIMEOUT_US 2000000LL
 #define MAX_PACKET 2048
+#define RTP_TASK_PRIORITY 16
 #define PAYLOAD_L16_STEREO 10
 
 static const char *TAG = "stream";
@@ -231,13 +232,16 @@ esp_err_t stream_init(void)
     if (target_fill > capacity * 3 / 4) target_fill = capacity * 3 / 4;
     target_fill &= ~(size_t)(FRAME_BYTES - 1);
     enabled = true;
-    if (xTaskCreate(receiver_task, "rtp_rx", 5120, NULL, 6, NULL) != pdPASS) {
+    /* Drain the UDP mailbox promptly when the Wi-Fi driver delivers bursts. */
+    if (xTaskCreate(receiver_task, "rtp_rx", 5120, NULL, RTP_TASK_PRIORITY, NULL) != pdPASS) {
         free(ring);
         ring = NULL;
         capacity = target_fill = 0;
         enabled = false;
         return ESP_ERR_NO_MEM;
     }
+    ESP_LOGI(TAG, "RTP task priority: %d; UDP mailbox: %d",
+             RTP_TASK_PRIORITY, CONFIG_LWIP_UDP_RECVMBOX_SIZE);
     ESP_LOGI(TAG, "PCM buffer: %u bytes; prefill %u ms", (unsigned)capacity,
              (unsigned)(target_fill * 1000 / BYTES_PER_SEC));
     return ESP_OK;
