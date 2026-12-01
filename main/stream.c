@@ -32,12 +32,18 @@ static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t *ring;
 static size_t capacity, read_pos, write_pos, used;
 static TaskHandle_t wakeup_task;
-static bool enabled, listening, active, started, starving;
+static bool enabled, listening, active, started;
 static int64_t last_packet;
 static uint32_t source_ip, source_ssrc;
 static uint16_t source_port, next_seq;
+#if ENABLE_DIAGNOSTICS
+static bool starving;
 static uint32_t packets, lost, late, overflow, underflow, corrections;
 static uint32_t clock_dropped, clock_repeated, startup_overflow, missing_frames;
+#define DIAG(...) do { __VA_ARGS__; } while (0)
+#else
+#define DIAG(...) do { } while (0)
+#endif
 static int32_t average_q8, clock_ppm;
 static int64_t average_at, clock_credit;
 
@@ -52,7 +58,8 @@ static void reset_clock(void)
 static void clear_buffer(void)
 {
     read_pos = write_pos = used = 0;
-    started = starving = false;
+    started = false;
+    DIAG(starving = false);
     reset_clock();
 }
 
@@ -77,8 +84,8 @@ static void put_bytes(const uint8_t *data, size_t n)
     if (n > capacity - used) {
         size_t drop = n - (capacity - used);
         discard_bytes(drop);
-        overflow += drop / FRAME_BYTES;
-        if (!started) startup_overflow += drop / FRAME_BYTES;
+        DIAG(overflow += drop / FRAME_BYTES;
+             if (!started) startup_overflow += drop / FRAME_BYTES);
     }
     size_t first = capacity - write_pos;
     if (first > n) first = n;
@@ -148,20 +155,20 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
         next_seq = seq;
         first_packet = true;
         clear_buffer();
-        packets = lost = late = overflow = underflow = corrections = 0;
-        clock_dropped = clock_repeated = startup_overflow = missing_frames = 0;
+        DIAG(packets = lost = late = overflow = underflow = corrections = 0;
+             clock_dropped = clock_repeated = startup_overflow = missing_frames = 0);
     } else if (source_ip != from->sin_addr.s_addr ||
                source_port != from->sin_port || source_ssrc != ssrc) goto done;
 
     int16_t seq_delta = (int16_t)(seq - next_seq);
-    if (seq_delta < 0) { ++late; goto done; }
-    lost += (uint16_t)seq_delta;
+    if (seq_delta < 0) { DIAG(++late); goto done; }
+    DIAG(lost += (uint16_t)seq_delta);
     /* Experiment: ignore RTP timestamps, preserving all queued audio.
      * Sequence numbers are still used for loss and duplicate/late detection. */
     put_bytes(p + off, bytes);
     next_seq = seq + 1;
     last_packet = now;
-    ++packets;
+    DIAG(++packets);
 done:
     portEXIT_CRITICAL(&mux);
     if (first_packet && wakeup_task) xTaskNotifyGive(wakeup_task);
@@ -222,7 +229,7 @@ esp_err_t stream_init(void)
 {
     /* Reserve more internal RAM for the Bluetooth SBC encoder. The previous
      * 48 KiB ring caused allocation failures during simultaneous playback. */
-    const size_t sizes[] = {32768, 24576, 16384};
+    const size_t sizes[] = {40960, 32768, 24576, 16384};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
             sizes[i] + 32768) continue;
@@ -319,27 +326,25 @@ size_t stream_read(uint8_t *dst, size_t len)
         /* Use every available complete frame; only the missing tail is silent.
          * Resume immediately on the next callback, without rebuffering. */
         size_t available = used;
-        if (!starving) ++underflow;
-        starving = true;
-        missing_frames += (n - available) / FRAME_BYTES;
+        DIAG(if (!starving) ++underflow;
+             starving = true;
+             missing_frames += (n - available) / FRAME_BYTES);
         if (available) take_bytes(dst, available);
         clock_credit = 0;
         portEXIT_CRITICAL(&mux);
         return available;
     }
-    starving = false;
+    DIAG(starving = false);
     update_clock(now, n);
     if (clock_credit >= CLOCK_CREDIT_UNIT && used >= n + FRAME_BYTES) {
         discard_bytes(FRAME_BYTES);
         clock_credit -= CLOCK_CREDIT_UNIT;
-        ++corrections;
-        ++clock_dropped;
+        DIAG(++corrections; ++clock_dropped);
     } else if (clock_credit <= -CLOCK_CREDIT_UNIT && n >= 2 * FRAME_BYTES) {
         take_bytes(dst, n - FRAME_BYTES);
         memcpy(dst + n - FRAME_BYTES, dst + n - 2 * FRAME_BYTES, FRAME_BYTES);
         clock_credit += CLOCK_CREDIT_UNIT;
-        ++corrections;
-        ++clock_repeated;
+        DIAG(++corrections; ++clock_repeated);
         if (clock_credit < -CLOCK_CREDIT_UNIT) clock_credit = -CLOCK_CREDIT_UNIT;
         portEXIT_CRITICAL(&mux);
         return n;
@@ -358,21 +363,28 @@ silence:
 void stream_add_status(cJSON *root)
 {
     bool a, l, en;
-    uint32_t ip, received, missed, reordered, dropped, underruns, adjusted;
-    size_t fill, cap;
+    uint32_t ip;
+    size_t cap;
+#if ENABLE_DIAGNOSTICS
+    uint32_t received, missed, reordered, dropped, underruns, adjusted;
+    size_t fill;
     uint32_t clock_drop, clock_repeat, startup_drop, average, missing;
     int32_t ppm;
     bool is_started;
+#endif
     portENTER_CRITICAL(&mux);
     expire_source(esp_timer_get_time());
     a = active; l = listening; en = enabled; ip = source_ip;
-    fill = used; cap = capacity;
+    cap = capacity;
+#if ENABLE_DIAGNOSTICS
+    fill = used;
     received = packets; missed = lost; reordered = late;
     dropped = overflow; underruns = underflow; adjusted = corrections;
     clock_drop = clock_dropped; clock_repeat = clock_repeated;
     startup_drop = startup_overflow; missing = missing_frames;
     average = (uint32_t)(average_q8 / 256);
     ppm = clock_ppm; is_started = started;
+#endif
     portEXIT_CRITICAL(&mux);
 
     cJSON *s = cJSON_AddObjectToObject(root, "stream");
@@ -384,9 +396,11 @@ void stream_add_status(cJSON *root)
     cJSON_AddBoolToObject(s, "receiving", a);
     cJSON_AddStringToObject(s, "source_ip", address);
     cJSON_AddNumberToObject(s, "port", STREAM_PORT);
+    cJSON_AddNumberToObject(s, "buffer_bytes", cap);
+    cJSON_AddBoolToObject(s, "diagnostics", ENABLE_DIAGNOSTICS);
+#if ENABLE_DIAGNOSTICS
     cJSON_AddNumberToObject(s, "buffer_percent", cap ? 100.0 * fill / cap : 0);
     cJSON_AddNumberToObject(s, "buffer_ms", fill * 1000 / BYTES_PER_SEC);
-    cJSON_AddNumberToObject(s, "buffer_bytes", cap);
     cJSON_AddNumberToObject(s, "prefill_ms", 0);
     cJSON_AddNumberToObject(s, "packets", received);
     cJSON_AddNumberToObject(s, "lost", missed);
@@ -431,4 +445,5 @@ void stream_add_status(cJSON *root)
         cJSON_AddNullToObject(s, "wifi_channel");
         cJSON_AddNullToObject(s, "wifi_rssi");
     }
+#endif
 }

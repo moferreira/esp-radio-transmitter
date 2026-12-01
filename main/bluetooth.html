@@ -28,8 +28,6 @@ small{display:block;color:#555;margin-top:8px}
 <button id="connect" disabled>Connect</button>
 <button id="disconnect" disabled>Disconnect</button>
 <button id="forget" disabled>Forget device</button>
-<button id="test" disabled>Test Audio (5 seconds)</button>
-<small>Keep the speaker volume low during the test.</small>
 <p id="message" role="status"></p>
 <hr>
 <h2>Stream Status</h2>
@@ -38,7 +36,9 @@ small{display:block;color:#555;margin-top:8px}
 <p id="stream">Loading...</p>
 <p>Listening Port: <strong>5004 / UDP</strong><br>
 Source IP: <strong id="source">—</strong><br>
-Buffer: <strong id="buffer">—</strong></p>
+PCM buffer capacity: <strong id="capacity">—</strong></p>
+<section id="diagnostics" hidden>
+<p>Buffer: <strong id="buffer">—</strong></p>
 <progress id="level" max="100" value="0" style="width:100%"></progress>
 <small id="stats"></small>
 <small id="clockStats"></small>
@@ -50,8 +50,8 @@ Wi-Fi RSSI: <strong id="rssi">—</strong><br>
 Free RAM: <strong id="heapFree">—</strong><br>
 Minimum free RAM since boot: <strong id="heapMin">—</strong><br>
 Largest free RAM block: <strong id="heapLargest">—</strong><br>
-PCM buffer capacity: <strong id="capacity">—</strong><br>
 Prefill: <strong id="prefill">—</strong></p>
+</section>
 <hr>
 <button id="factory" style="background:#a22d2d" disabled>Set Factory Defaults</button>
 <small>Erases Wi-Fi settings and Bluetooth pairing, then reboots into setup mode.</small>
@@ -70,7 +70,6 @@ function controls(){
     s.state==='connected' || s.state==='connecting' || (s.state==='disconnected' && s.auto_connect));
   $('forget').disabled=!usable || s.scanning || !s.saved.mac ||
     !['connected','disconnected'].includes(s.state);
-  $('test').disabled=!usable || s.state!=='connected' || s.media_busy || !!s.stream?.receiving;
   $('factory').disabled=!token || busy;
   $('refresh').disabled=!token || busy || loading;
 }
@@ -105,6 +104,9 @@ async function refresh(){
     if(r){
       $('stream').textContent=!r.available?'Unavailable':state.playing?'Receiving / Playing':r.receiving?'Receiving / Buffering or waiting for Bluetooth':'Idle';
       $('source').textContent=r.source_ip||'—';
+      $('capacity').textContent=Number.isFinite(r.buffer_bytes)?(r.buffer_bytes/1024).toFixed(0)+' KiB':'—';
+      $('diagnostics').hidden=!r.diagnostics;
+      if(r.diagnostics){
       $('buffer').textContent=Math.round(r.buffer_percent)+'% ('+r.buffer_ms+' ms)';
       $('level').value=r.buffer_percent;
       const bytes=v=>Number.isFinite(v)?v+' B ('+(v/1024).toFixed(1)+' KiB)':'—';
@@ -125,6 +127,7 @@ async function refresh(){
         ' | Clock drops: '+r.clock_dropped+' | Repeats: '+r.clock_repeated+
         ' | Startup overflow: '+r.startup_overflow_frames+
         ' | Missing audio frames: '+r.missing_frames;
+      }
     }
   }catch(e){state=null;$('status').textContent=e.message;}
   finally{loading=false;controls();}
@@ -141,7 +144,7 @@ async function action(name){
   }catch(e){actionError=e.message;}
   finally{busy=false;await refresh();}
 }
-for(const name of ['scan','connect','disconnect','forget','test'])
+for(const name of ['scan','connect','disconnect','forget'])
   $(name).addEventListener('click',()=>action(name));
 $('factory').addEventListener('click',async()=>{
   if(busy||!confirm('Erase all saved settings and Bluetooth pairing, then reboot?'))return;

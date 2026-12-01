@@ -8,6 +8,11 @@
 #include "freertos/task.h"
 
 #define STREAM_PORT 5004
+
+/* Set to 1 for a diagnostic build. No logging or polling is enabled by it. */
+#ifndef ENABLE_DIAGNOSTICS
+#define ENABLE_DIAGNOSTICS 0
+#endif
 esp_err_t stream_init(void);
 void stream_disable(void);
 bool stream_active(void);
