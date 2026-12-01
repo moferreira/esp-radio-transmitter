@@ -232,7 +232,7 @@ esp_err_t stream_init(void)
 {
     /* Reserve more internal RAM for the Bluetooth SBC encoder. The previous
      * 48 KiB ring caused allocation failures during simultaneous playback. */
-    const size_t sizes[] = {24576, 16384};
+    const size_t sizes[] = {32768, 24576, 16384};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
             sizes[i] + 32768) continue;
@@ -243,7 +243,7 @@ esp_err_t stream_init(void)
         ESP_LOGE(TAG, "Not enough internal RAM for RTP buffer");
         return ESP_ERR_NO_MEM;
     }
-    target_fill = BYTES_PER_SEC / 10; /* 100 ms */
+    target_fill = BYTES_PER_SEC * 70 / 1000; /* 70 ms */
     if (target_fill > capacity * 3 / 4) target_fill = capacity * 3 / 4;
     target_fill &= ~(size_t)(FRAME_BYTES - 1);
     enabled = true;
@@ -291,7 +291,7 @@ bool stream_buffer_ready(void)
 
 /* Estimate long-term buffer occupancy, not individual RTP packet arrivals.
  * The steady-state target is half the ring, leaving room for Wi-Fi bursts.
- * Prefill is still 100 ms. Q8 smoothing uses about 0.6-1 s of history.
+ * Prefill is 70 ms. Q8 smoothing uses about 0.6-1 s of history.
  * A fractional frame budget bounds corrections by PCM frames, rather than
  * by the number or size of Bluetooth encoder callbacks. */
 static void update_clock(int64_t now, size_t n)
