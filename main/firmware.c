@@ -10,6 +10,7 @@
 #include "freertos/task.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
+#include "esp_image_format.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -91,7 +92,7 @@ static bool compatible_header(const uint8_t *data, size_t length)
 {
     if (length < COMPAT_OFFSET + sizeof(radio_ota_compat) ||
         data[0] != 0xe9 || !data[1] || data[1] > 16 ||
-        data[12] != 0 || data[13] != 0) return false;
+        data[12] != 0 || data[13] != 0 || data[23] != 1) return false;
     esp_app_desc_t desc;
     memcpy(&desc, data + DESC_OFFSET, sizeof(desc));
     return desc.magic_word == ESP_APP_DESC_MAGIC_WORD &&
@@ -173,6 +174,16 @@ static void upload_task(void *arg)
     if (err != ESP_OK) {
         error = "Firmware image validation failed. Restarting previous firmware.";
         ESP_LOGE(TAG, "esp_ota_end: %s", esp_err_to_name(err));
+        goto done;
+    }
+    /* A valid image may be shorter than a padded upload or have residual
+     * flash bytes beyond a truncated file. Require exactly the SDK image
+     * length, including its appended hash, before changing boot selection. */
+    esp_partition_pos_t pos = {.offset = target->address, .size = target->size};
+    esp_image_metadata_t metadata = {0};
+    err = esp_image_get_metadata(&pos, &metadata);
+    if (err != ESP_OK || metadata.image_len != req->content_len) {
+        error = "Application image length mismatch. Upload the exact application .bin.";
         goto done;
     }
     err = esp_ota_set_boot_partition(target);

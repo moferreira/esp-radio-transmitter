@@ -83,7 +83,8 @@ released, RTP audio processing is disabled and the speaker is disconnected.
 The UDP task can still drain incoming packets until reboot. Stop the sender
 before updating if possible. No additional polling or permanent OTA task.
 The inactive app slot is erased/written incrementally. The SDK validates
-the image before changing the boot partition. A partial/invalid upload
+the image and exact image length (including its appended hash) before
+changing the boot partition. A partial/invalid upload
 restarts the previous firmware. Do not remove power during an update.
 
 Rollback is enabled in the bootloader. After an OTA boot the firmware
