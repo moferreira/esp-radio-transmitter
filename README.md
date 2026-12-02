@@ -59,11 +59,16 @@ open by design; Wi-Fi credentials are stored in unencrypted NVS.
 No Play API, polling, permanent HTTP client or configured server address.
 Valid RTP starts connection attempts; failed attempts are retried after
 five seconds when RTP continues (an in-flight attempt can take up to 30
-seconds). An abnormal A2DP loss is retried. A normal unexpected A2DP
-disconnect from an established link, or explicit HCI remote power-off,
-suppresses playback and schedules one HTTP POST /api/receiver/stop to
-the RTP sender's IPv4 address, port 80. HCI 0x00 by itself is not used as
-proof of power-off. A failed initial connection never requests Stop.
+seconds). An abnormal A2DP loss is retried. An unexpected A2DP disconnect
+from an established link is correlated with the ACL HCI reason (up to
+1.5 seconds). Explicit HCI power-off or a normal A2DP disconnect with
+a normal/unspecified-success HCI reason requests Stop; a link timeout
+or other failure overrides A2DP normal and is retried. If no ACL event
+arrives in that window, the A2DP classification is used. Debug Mode
+reports the decision in BT_DIAG LOSS_DECISION (HCI decimal, -1 if absent).
+Stop suppresses playback and schedules one HTTP POST /api/receiver/stop
+to the RTP sender's IPv4 address, port 80. HCI 0x00 by itself is not used
+as proof of power-off. A failed initial connection never requests Stop.
 
 The sender first terminates VLC on a user Stop, then POSTs /api/stop
 to the ESP's port 80. Both requests are empty with X-Radio-Control: 1.

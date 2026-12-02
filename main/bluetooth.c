@@ -39,6 +39,7 @@
 #endif
 #define IDLE_DISCONNECT_US (RADIO_IDLE_DISCONNECT_SECONDS * 1000000LL)
 #define HTTP_STOP_US 1500000LL
+#define LOSS_REASON_US 1500000LL
 
 static const char *TAG = "bluetooth";
 typedef struct {
@@ -73,9 +74,12 @@ static bool debug_enabled;
 static bool operational, updating;
 static int64_t disconnect_deadline;
 static uint32_t pending_stop_ip, pending_stop_generation, attempt_generation;
-/* GAP may report explicit power-off after the A2DP disconnect event. */
-static uint32_t lost_generation;
-static int64_t lost_at;
+/* GAP and A2DP callbacks can arrive in either order. Correlate only
+ * events from the current established link, before attempting reconnect. */
+static stream_control_t lost_source;
+static bool loss_pending, loss_normal;
+static int64_t lost_at, acl_at;
+static int acl_hci;
 
 static bool has_peer(const peer_t *p)
 {
@@ -317,9 +321,37 @@ static void speaker_stop(const stream_control_t *source)
     atomic_store(&stream_output, false);
     pending_stop_ip = source->ip;
     pending_stop_generation = source->generation;
-    lost_generation = 0;
+    loss_pending = false;
     set_message("Speaker disconnected normally; stopping stream");
     if (bt_task_handle) xTaskNotifyGive(bt_task_handle);
+}
+
+/* Called under the Bluetooth lock. A2DP normal is not conclusive if
+ * the controller subsequently reports a link timeout or another failure. */
+static void resolve_loss(stream_control_t *source, int64_t now)
+{
+    if (!loss_pending) return;
+    if (updating || source->blocked || source->ip != lost_source.ip ||
+        source->generation != lost_source.generation) {
+        loss_pending = false;
+        return;
+    }
+    bool have_acl = acl_at && acl_at >= lost_at - LOSS_REASON_US &&
+        acl_at <= lost_at + LOSS_REASON_US;
+    if (!have_acl && now - lost_at < LOSS_REASON_US) return;
+    bool stop = (have_acl && acl_hci == ESP_HCI_ERR_REMOTE_POWER_OFF) ||
+        (loss_normal && (!have_acl || acl_hci == ESP_HCI_ERR_SUCCESS ||
+            acl_hci == ESP_HCI_ERR_REMOTE_USER_TERM_CONN ||
+            acl_hci == ESP_HCI_ERR_LOCALHOST_TERM_CONN));
+    if (debug_enabled)
+        ESP_LOGI(TAG, "BT_DIAG LOSS_DECISION normal=%d hci=%d stop=%d",
+                 loss_normal, have_acl ? acl_hci : -1, stop);
+    loss_pending = false;
+    acl_at = 0;
+    if (stop) {
+        speaker_stop(&lost_source);
+        stream_control_snapshot(source);
+    }
 }
 
 /* One short, nonblocking TCP transaction, outside the Bluetooth lock and
@@ -450,16 +482,18 @@ static void gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
     case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT:
         debug_acl("DISCONNECT_COMPLETE", p->acl_disconn_cmpl_stat.bda,
                   p->acl_disconn_cmpl_stat.handle, p->acl_disconn_cmpl_stat.reason);
-        /* 0x00 alone is not a power-off indication. A specific 0x15
-         * may arrive before A2DP or just after an abnormal A2DP event. */
+        /* A local Stop has already moved link to DISCONNECTING.
+         * Do not interpret that ACL completion as the speaker's Stop. */
         if (operational && !updating && same_mac(p->acl_disconn_cmpl_stat.bda, target.mac) &&
-            p->acl_disconn_cmpl_stat.reason == ESP_BT_STATUS_HCI_PEER_POWER_OFF) {
-            stream_control_t source;
-            stream_control_snapshot(&source);
-            if (link == CONNECTED || (link == IDLE && lost_generation &&
-                lost_generation == source.generation &&
-                esp_timer_get_time() - lost_at < RETRY_US))
+            (link == CONNECTED || (link == IDLE && loss_pending))) {
+            acl_at = esp_timer_get_time();
+            acl_hci = hci_from_gap_status(p->acl_disconn_cmpl_stat.reason);
+            if (link == CONNECTED && acl_hci == ESP_HCI_ERR_REMOTE_POWER_OFF) {
+                stream_control_t source;
+                stream_control_snapshot(&source);
                 speaker_stop(&source);
+            }
+            if (bt_task_handle) xTaskNotifyGive(bt_task_handle);
         }
         break;
     case ESP_BT_GAP_DISC_RES_EVT:
@@ -538,6 +572,8 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
                 break;
             }
             link = CONNECTED;
+            loss_pending = false;
+            acl_at = 0;
             auto_connect = true;
             if (memcmp(&saved, &target, sizeof(saved)) != 0) {
                 esp_err_t err = persist(&target);
@@ -558,11 +594,12 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
             if (operational && !updating && link == CONNECTED) {
                 stream_control_t source;
                 stream_control_snapshot(&source);
-                if (p->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL)
-                    speaker_stop(&source);
-                else if (source.active && !source.blocked) {
-                    lost_generation = source.generation;
+                if (!source.blocked && source.ip && source.last_packet_us &&
+                    esp_timer_get_time() - source.last_packet_us < IDLE_DISCONNECT_US) {
+                    lost_source = source;
+                    loss_normal = p->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL;
                     lost_at = esp_timer_get_time();
+                    loss_pending = true;
                 }
             }
             atomic_store(&stream_output, false);
@@ -622,12 +659,13 @@ static void bluetooth_task(void *arg)
         int64_t now = esp_timer_get_time();
         stream_control_t source;
         stream_control_snapshot(&source);
+        resolve_loss(&source, now);
         /* A fresh source can start immediately; the retry deadline still
          * applies after a failed attempt. No connection without RTP. */
-        if (ready && !scanning && !forget_pending && !updating && auto_connect && link == IDLE &&
-            has_peer(&saved) && (!operational || source.active) &&
+        if (ready && !scanning && !forget_pending && !updating && !loss_pending &&
+            auto_connect && link == IDLE && has_peer(&saved) && (!operational || source.active) &&
             (now >= retry_at || (operational && source.generation != attempt_generation))) {
-            lost_generation = 0;
+            acl_at = 0;
             attempt_generation = source.generation;
             connect_peer(&saved);
         }
@@ -739,6 +777,8 @@ void bluetooth_pause_for_update(void)
     if (!lock) return;
     xSemaphoreTake(lock, portMAX_DELAY);
     updating = true;
+    loss_pending = false;
+    acl_at = 0;
     pending_stop_ip = pending_stop_generation = 0;
     auto_connect = false;
     atomic_store(&stream_output, false);
@@ -753,7 +793,8 @@ bool bluetooth_remote_stop(uint32_t ip)
     bool accepted = operational && !updating && stream_stop_source(ip, 0);
     if (accepted) {
         pending_stop_ip = pending_stop_generation = 0;
-        lost_generation = 0;
+        loss_pending = false;
+        acl_at = 0;
         atomic_store(&stream_output, false);
         if (link == CONNECTED || link == CONNECTING) disconnect_peer();
         set_message("Stop requested by media server");
