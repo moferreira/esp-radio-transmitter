@@ -83,9 +83,11 @@ the ESP to re-arm. A Bluetooth link with no RTP for
 30 seconds is disconnected (RADIO_IDLE_DISCONNECT_SECONDS in bluetooth.c).
 A normal A2DP disconnection can have causes other than the power button.
 
-If DISCONNECTING never completes, recovery restarts the ESP after 15
-seconds, deferred during an OTA or while a deliberately suppressed stream
-continues. Recovery does not assume the BT stack is disconnected.
+If the ACL disconnects without an A2DP callback, the firmware requests
+disconnect after the 1.5-second correlation window. If DISCONNECTING
+never completes, recovery restarts the ESP after 15 seconds, deferred
+during an OTA or while packets of a deliberately suppressed stream
+continue arriving. Recovery does not assume the BT stack is disconnected.
 The short outbound HTTP exchange is bounded to 1.5 seconds and runs
 outside callbacks/locks, on the existing Bluetooth task. An unacknowledged
 Stop is not retried blindly; the local stream remains suppressed.

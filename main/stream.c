@@ -165,7 +165,11 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
     }
     if (!active) {
         active = true;
-        if (++source_generation == 0) ++source_generation;
+        /* A gap in one RTP session is not a new sender generation. */
+        if (!source_generation || source_ip != from->sin_addr.s_addr ||
+            source_port != from->sin_port || source_ssrc != ssrc) {
+            if (++source_generation == 0) ++source_generation;
+        }
         source_ip = from->sin_addr.s_addr;
         source_port = from->sin_port;
         source_ssrc = ssrc;

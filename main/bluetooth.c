@@ -597,6 +597,7 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
                 if (!source.blocked && source.ip && source.last_packet_us &&
                     esp_timer_get_time() - source.last_packet_us < IDLE_DISCONNECT_US) {
                     lost_source = source;
+                    attempt_generation = source.generation;
                     loss_normal = p->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL;
                     lost_at = esp_timer_get_time();
                     loss_pending = true;
@@ -673,6 +674,12 @@ static void bluetooth_task(void *arg)
             (source.blocked || !source.last_packet_us ||
              now - source.last_packet_us >= IDLE_DISCONNECT_US)) {
             debug_request("STREAM_STOP_OR_IDLE", ESP_OK);
+            disconnect_peer();
+        }
+        /* ACL is already gone but the A2DP state callback never arrived. */
+        if (operational && !updating && link == CONNECTED && acl_at &&
+            now - acl_at >= LOSS_REASON_US) {
+            debug_request("ACL_LOST_WITHOUT_A2DP", ESP_ERR_TIMEOUT);
             disconnect_peer();
         }
         if (link == CONNECTING && now >= connect_at) {
