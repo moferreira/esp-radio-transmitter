@@ -303,6 +303,15 @@ bool stream_is_listening(void)
     return value;
 }
 
+bool stream_debug_active(void)
+{
+    portENTER_CRITICAL(&mux);
+    bool value = enabled && active &&
+        esp_timer_get_time() - last_packet < SOURCE_TIMEOUT_US;
+    portEXIT_CRITICAL(&mux);
+    return value;
+}
+
 bool stream_active(void)
 {
     portENTER_CRITICAL(&mux);

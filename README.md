@@ -24,7 +24,18 @@ ESP32, 4 MB flash, 240 MHz, ESP-IDF 5.5.x; no PSRAM dependency.
   reports RTP packets/loss/late packets, underruns, discarded/missing
   frames, clock correction, buffer occupancy/capacity, free/minimum/largest
   internal heap, Wi-Fi signal and Bluetooth state, including stack
-  high-water marks for the receiver and Bluetooth tasks. Standard
+  high-water marks for the receiver and Bluetooth tasks. The Bluetooth
+  `BT_DIAG` lines record connection/disconnection requests and timeouts,
+  A2DP connection-state events, and GAP ACL connection/disconnection
+  completion events (peer MAC, ESP status, decoded HCI reason, link/media
+  state and active RTP). The existing five-second report includes link
+  state, automatic reconnection flag, and remaining retry/connect timeout
+  in milliseconds (-1 means not applicable). The HCI and A2DP reason
+  namespaces are different: e.g. ESP status 0x115 corresponds to HCI
+  0x15 (remote power off), whereas A2DP disc_rsn=0 only means normal
+  disconnection. A speaker may not report a specific power-off reason.
+  These event logs are enabled only in Debug Mode with a saved peer;
+  no extra periodic task or change to reconnection policy. Standard
   application/IDF logs up to INFO are enabled. The web page offers
   **Normal Mode**, **Factory Defaults** and **Firmware Update**. Reopen the root page after
   a mode-change reboot.

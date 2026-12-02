@@ -1,6 +1,7 @@
 /* Bluetooth Classic A2DP source and local pairing control. */
 #include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -52,6 +53,8 @@ static int64_t retry_at, connect_at, media_deadline;
 static char message[128] = "Initializing Bluetooth";
 static atomic_bool stream_output;
 static int64_t next_media_attempt;
+/* Immutable after initialization; no extra polling in Normal Mode. */
+static bool debug_enabled;
 
 static bool has_peer(const peer_t *p)
 {
@@ -68,6 +71,142 @@ static void format_mac(const uint8_t *mac, char *out)
 {
     snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+/* These helpers only observe state. The caller holds the Bluetooth lock.
+ * stream_debug_active() does not expire or clear the RTP source. */
+static const char *link_name(link_state_t state)
+{
+    switch (state) {
+    case IDLE: return "IDLE";
+    case CONNECTING: return "CONNECTING";
+    case CONNECTED: return "CONNECTED";
+    case DISCONNECTING: return "DISCONNECTING";
+    default: return "UNKNOWN";
+    }
+}
+
+static const char *media_name(media_state_t state)
+{
+    switch (state) {
+    case MEDIA_IDLE: return "IDLE";
+    case MEDIA_STARTING: return "STARTING";
+    case MEDIA_PLAYING: return "PLAYING";
+    case MEDIA_STOPPING: return "STOPPING";
+    default: return "UNKNOWN";
+    }
+}
+
+static const char *a2dp_state_name(esp_a2d_connection_state_t state)
+{
+    switch (state) {
+    case ESP_A2D_CONNECTION_STATE_DISCONNECTED: return "DISCONNECTED";
+    case ESP_A2D_CONNECTION_STATE_CONNECTING: return "CONNECTING";
+    case ESP_A2D_CONNECTION_STATE_CONNECTED: return "CONNECTED";
+    case ESP_A2D_CONNECTION_STATE_DISCONNECTING: return "DISCONNECTING";
+    default: return "UNKNOWN";
+    }
+}
+
+/* ESP-IDF 5.5.x btc_hci_to_esp_status() maps most HCI reasons to
+ * BASE_FOR_HCI_ERR | reason, with explicit exceptions below.
+ * Never interpret a plain esp_bt_status_t as a raw HCI reason. */
+static int hci_from_gap_status(esp_bt_status_t status)
+{
+    if (status >= ESP_BT_STATUS_BASE_FOR_HCI_ERR &&
+        status <= ESP_BT_STATUS_BASE_FOR_HCI_ERR + 0xff)
+        return (int)status - ESP_BT_STATUS_BASE_FOR_HCI_ERR;
+    switch (status) {
+    case ESP_BT_STATUS_SUCCESS: return ESP_HCI_ERR_SUCCESS;
+    case ESP_BT_STATUS_TIMEOUT: return ESP_HCI_ERR_CONN_ACCEPT_TIMEOUT;
+    case ESP_BT_STATUS_PENDING: return ESP_HCI_ERR_UNKNOWN_CMD;
+    case ESP_BT_STATUS_UNACCEPT_CONN_INTERVAL: return ESP_HCI_ERR_UNACCEPT_CONN_PARAM;
+    case ESP_BT_STATUS_PARAM_OUT_OF_RANGE: return ESP_HCI_ERR_PARAM_OUT_OF_MANDATORY_RANGE;
+    case ESP_BT_STATUS_ERR_ILLEGAL_PARAMETER_FMT: return ESP_HCI_ERR_INVALID_PARAM;
+    case ESP_BT_STATUS_UNSUPPORTED: return ESP_HCI_ERR_UNSUPP_FEATURE_PARAM_VAL;
+    default: return -1;
+    }
+}
+
+static const char *hci_description(int hci)
+{
+    switch (hci) {
+    case 0x00: return "Success";
+    case 0x01: return "Unknown HCI command";
+    case 0x02: return "Unknown connection identifier";
+    case 0x03: return "Hardware failure";
+    case 0x04: return "Page timeout";
+    case 0x05: return "Authentication failure";
+    case 0x06: return "PIN or key missing";
+    case 0x07: return "Memory capacity exceeded";
+    case 0x08: return "Connection timeout";
+    case 0x09: return "Connection limit exceeded";
+    case 0x0b: return "Connection already exists";
+    case 0x0c: return "Command disallowed";
+    case 0x0d: return "Connection rejected: limited resources";
+    case 0x0e: return "Connection rejected: security";
+    case 0x0f: return "Connection rejected: unacceptable address";
+    case 0x10: return "Connection accept timeout";
+    case 0x11: return "Unsupported feature or parameter";
+    case 0x12: return "Invalid HCI command parameters";
+    case 0x13: return "Remote user terminated connection";
+    case 0x14: return "Remote device low resources";
+    case 0x15: return "Remote device power off";
+    case 0x16: return "Local host terminated connection";
+    case 0x17: return "Repeated attempts";
+    case 0x18: return "Pairing not allowed";
+    case 0x1f: return "Unspecified error";
+    case 0x22: return "LMP response timeout";
+    case 0x30: return "Parameter out of mandatory range";
+    case 0x3a: return "Controller busy";
+    case 0x3b: return "Unacceptable connection parameters";
+    case 0x3e: return "Connection failed to establish";
+    case 0x44: return "Operation cancelled by host";
+    default: return "Unclassified HCI reason";
+    }
+}
+
+static void debug_acl(const char *event, const uint8_t *addr, uint16_t handle,
+                      esp_bt_status_t status)
+{
+    if (!debug_enabled) return;
+    char mac[18];
+    format_mac(addr, mac);
+    int hci = hci_from_gap_status(status);
+    char reason[12] = "unknown";
+    if (hci >= 0) snprintf(reason, sizeof(reason), "0x%02X", (unsigned)hci);
+    ESP_LOGI(TAG, "BT_DIAG ACL_%s peer=%s handle=0x%04X esp_status=0x%03X hci=%s (%s) link=%s media=%s rtp=%d",
+             event, mac, (unsigned)handle, (unsigned)status, reason,
+             hci >= 0 ? hci_description(hci) : "Unmapped ESP status",
+             link_name(link), media_name(media), stream_debug_active());
+}
+
+static void debug_request(const char *event, esp_err_t result)
+{
+    if (!debug_enabled) return;
+    char mac[18];
+    format_mac(target.mac, mac);
+    ESP_LOGI(TAG, "BT_DIAG %s peer=%s result=%s link=%s media=%s rtp=%d auto_connect=%d",
+             event, mac, esp_err_to_name(result), link_name(link),
+             media_name(media), stream_debug_active(), auto_connect);
+}
+
+static void debug_a2dp(const esp_a2d_cb_param_t *p)
+{
+    if (!debug_enabled) return;
+    char mac[18];
+    format_mac(p->conn_stat.remote_bda, mac);
+    const char *reason = "n/a";
+    int code = -1;
+    if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+        code = (int)p->conn_stat.disc_rsn;
+        if (code == ESP_A2D_DISC_RSN_NORMAL) reason = "Normal (local or remote)";
+        else if (code == ESP_A2D_DISC_RSN_ABNORMAL) reason = "Abnormal (signal loss)";
+        else reason = "Unknown";
+    }
+    ESP_LOGI(TAG, "BT_DIAG A2DP_STATE peer=%s state=%s disc_rsn=%d (%s) link_before=%s media=%s rtp=%d",
+             mac, a2dp_state_name(p->conn_stat.state), code, reason,
+             link_name(link), media_name(media), stream_debug_active());
 }
 
 static void set_message(const char *text)
@@ -123,6 +262,7 @@ static esp_err_t connect_peer(const peer_t *peer)
         retry_at = esp_timer_get_time() + RETRY_US;
         set_error("Connect failed", err);
     } else set_message("Connecting");
+    debug_request("CONNECT_REQUEST", err);
     return err;
 }
 
@@ -135,6 +275,7 @@ static esp_err_t disconnect_peer(void)
         link = DISCONNECTING;
         set_message("Disconnecting");
     } else set_error("Disconnect failed", err);
+    debug_request("DISCONNECT_REQUEST", err);
     return err;
 }
 
@@ -194,6 +335,14 @@ static void gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
     switch (event) {
+    case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
+        debug_acl("CONNECT_COMPLETE", p->acl_conn_cmpl_stat.bda,
+                  p->acl_conn_cmpl_stat.handle, p->acl_conn_cmpl_stat.stat);
+        break;
+    case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT:
+        debug_acl("DISCONNECT_COMPLETE", p->acl_disconn_cmpl_stat.bda,
+                  p->acl_disconn_cmpl_stat.handle, p->acl_disconn_cmpl_stat.reason);
+        break;
     case ESP_BT_GAP_DISC_RES_EVT:
         if (scanning) remember_result(p);
         break;
@@ -258,6 +407,7 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
         set_message(ready ? "Bluetooth ready" : "A2DP initialization failed");
         break;
     case ESP_A2D_CONNECTION_STATE_EVT:
+        debug_a2dp(p);
         if (!same_mac(p->conn_stat.remote_bda, target.mac)) {
             if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED)
                 esp_a2d_source_disconnect(p->conn_stat.remote_bda);
@@ -341,6 +491,7 @@ static void bluetooth_task(void *arg)
         if (ready && !scanning && !forget_pending && auto_connect && link == IDLE &&
             has_peer(&saved) && now >= retry_at) connect_peer(&saved);
         if (link == CONNECTING && now >= connect_at) {
+            debug_request("CONNECT_TIMEOUT", ESP_ERR_TIMEOUT);
             disconnect_peer();
             connect_at = now + CONNECT_US;
         }
@@ -366,11 +517,12 @@ static void bluetooth_task(void *arg)
     }
 }
 
-esp_err_t bluetooth_init(void)
+esp_err_t bluetooth_init(bool debug_mode)
 {
     lock = xSemaphoreCreateMutex();
     if (!lock) return ESP_ERR_NO_MEM;
     load_peer();
+    debug_enabled = debug_mode && has_peer(&saved);
     esp_bt_controller_config_t config = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     esp_err_t err;
     /* Release unused BLE controller memory before initializing Classic BT. */
@@ -439,16 +591,33 @@ void bluetooth_debug_report(void)
 {
     if (!lock) return;
     char mac[18] = "";
-    bool connected, playing, is_ready;
+    bool connected, playing, is_ready, reconnect, is_scanning, forgetting, rtp;
+    link_state_t state;
+    media_state_t media_state;
+    int64_t retry_ms = -1, connect_ms = -1;
     xSemaphoreTake(lock, portMAX_DELAY);
+    state = link;
+    media_state = media;
     connected = link == CONNECTED;
     playing = media == MEDIA_PLAYING;
     is_ready = ready;
+    reconnect = auto_connect;
+    is_scanning = scanning;
+    forgetting = forget_pending;
+    rtp = stream_debug_active();
+    int64_t now = esp_timer_get_time();
+    if (link == IDLE && auto_connect && has_peer(&saved))
+        retry_ms = retry_at > now ? (retry_at - now) / 1000 : 0;
+    if (link == CONNECTING)
+        connect_ms = connect_at > now ? (connect_at - now) / 1000 : 0;
     if (has_peer(&saved)) format_mac(saved.mac, mac);
     xSemaphoreGive(lock);
     ESP_LOGI(TAG, "ready=%d connected=%d playing=%d peer=%s BT task stack minimum free=%u B",
              is_ready, connected, playing, mac,
              bt_task_handle ? (unsigned)uxTaskGetStackHighWaterMark(bt_task_handle) : 0);
+    ESP_LOGI(TAG, "BT_DIAG STATUS link=%s media=%s rtp=%d auto_connect=%d scanning=%d forgetting=%d retry_ms=%" PRId64 " connect_timeout_ms=%" PRId64,
+             link_name(state), media_name(media_state), rtp, reconnect,
+             is_scanning, forgetting, retry_ms, connect_ms);
 }
 
 static cJSON *peer_json(const peer_t *p)

@@ -3,7 +3,7 @@
 #include "esp_http_server.h"
 #include <stdbool.h>
 
-esp_err_t bluetooth_init(void);
+esp_err_t bluetooth_init(bool debug_mode);
 bool bluetooth_has_saved_peer(void);
 bool bluetooth_pairing_complete(void);
 bool bluetooth_ready(void);

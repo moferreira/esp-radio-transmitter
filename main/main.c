@@ -628,7 +628,7 @@ void app_main(void)
     ESP_LOGI(TAG, "Network ready; HTTP server on port 80");
     esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
     if (ps_err != ESP_OK) ESP_LOGW(TAG, "Wi-Fi power save: %s", esp_err_to_name(ps_err));
-    esp_err_t bt_err = bluetooth_init();
+    esp_err_t bt_err = bluetooth_init(debug_mode);
     bluetooth_available = bt_err == ESP_OK;
     if (!bluetooth_available) ESP_LOGE(TAG, "Bluetooth initialization failed: %s", esp_err_to_name(bt_err));
     pairing_mode = !bluetooth_available || !bluetooth_has_saved_peer();
