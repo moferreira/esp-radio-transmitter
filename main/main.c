@@ -498,11 +498,29 @@ static esp_err_t receiver_stop_handler(httpd_req_t *req)
     if (httpd_req_get_hdr_value_str(req, "X-Radio-Control", control, sizeof(control)) != ESP_OK ||
         strcmp(control, "1") || req->content_len)
         return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Invalid receiver control request");
+    /* A missing port can only stop an already inactive RTP source.
+     * Reject invalid or oversized headers, never treat them as missing. */
+    char port_text[6];
+    uint32_t port = 0;
+    esp_err_t port_err = httpd_req_get_hdr_value_str(req, "X-Radio-RTP-Port",
+                                                    port_text, sizeof(port_text));
+    if (port_err == ESP_OK) {
+        for (const char *c = port_text; *c; ++c) {
+            if (*c < '0' || *c > '9')
+                return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid RTP port");
+            port = port * 10U + (unsigned)(*c - '0');
+        }
+        if (!port || port > 65535)
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid RTP port");
+    } else if (port_err != ESP_ERR_NOT_FOUND) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid RTP port");
+    }
     struct sockaddr_in peer = {0};
     socklen_t len = sizeof(peer);
     if (getpeername(httpd_req_to_sockfd(req), (struct sockaddr *)&peer, &len) != 0 ||
-        peer.sin_family != AF_INET || !bluetooth_remote_stop(peer.sin_addr.s_addr))
-        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not the RTP source");
+        peer.sin_family != AF_INET ||
+        !bluetooth_remote_stop(peer.sin_addr.s_addr, (uint16_t)port))
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not the current RTP source");
     return httpd_resp_sendstr(req, "OK");
 }
 

@@ -74,6 +74,7 @@ static bool debug_enabled;
 static bool operational, updating;
 static int64_t disconnect_deadline;
 static uint32_t pending_stop_ip, pending_stop_generation, attempt_generation;
+static uint16_t pending_stop_port;
 /* GAP and A2DP callbacks can arrive in either order. Correlate only
  * events from the current established link, before attempting reconnect. */
 static stream_control_t lost_source;
@@ -317,10 +318,11 @@ static void speaker_stop(const stream_control_t *source)
         !source->last_packet_us ||
         esp_timer_get_time() - source->last_packet_us >= IDLE_DISCONNECT_US)
         return;
-    if (!stream_stop_source(source->ip, source->generation)) return;
+    if (!stream_stop_source(source->ip, source->generation, source->port)) return;
     atomic_store(&stream_output, false);
     pending_stop_ip = source->ip;
     pending_stop_generation = source->generation;
+    pending_stop_port = source->port;
     loss_pending = false;
     set_message("Speaker disconnected normally; stopping stream");
     if (bt_task_handle) xTaskNotifyGive(bt_task_handle);
@@ -339,10 +341,9 @@ static void resolve_loss(stream_control_t *source, int64_t now)
     bool have_acl = acl_at && acl_at >= lost_at - LOSS_REASON_US &&
         acl_at <= lost_at + LOSS_REASON_US;
     if (!have_acl && now - lost_at < LOSS_REASON_US) return;
-    bool stop = (have_acl && acl_hci == ESP_HCI_ERR_REMOTE_POWER_OFF) ||
-        (loss_normal && (!have_acl || acl_hci == ESP_HCI_ERR_SUCCESS ||
-            acl_hci == ESP_HCI_ERR_REMOTE_USER_TERM_CONN ||
-            acl_hci == ESP_HCI_ERR_LOCALHOST_TERM_CONN));
+    bool stop = have_acl && (acl_hci == ESP_HCI_ERR_REMOTE_POWER_OFF ||
+        (loss_normal && (acl_hci == ESP_HCI_ERR_SUCCESS ||
+            acl_hci == ESP_HCI_ERR_REMOTE_USER_TERM_CONN)));
     if (debug_enabled)
         ESP_LOGI(TAG, "BT_DIAG LOSS_DECISION normal=%d hci=%d stop=%d",
                  loss_normal, have_acl ? acl_hci : -1, stop);
@@ -372,15 +373,16 @@ static bool socket_ready(int fd, bool writing, int64_t deadline)
     }
 }
 
-static void post_sender_stop(uint32_t ip)
+static void post_sender_stop(uint32_t ip, uint16_t port)
 {
-    char host[16], request[160], response[13] = {0};
+    char host[16], request[192], response[13] = {0};
     ip4_addr_t addr = {.addr = ip};
     if (!ip4addr_ntoa_r(&addr, host, sizeof(host))) return;
     /* Only the agreed local HTTP endpoint, not an arbitrary supplied URL. */
     int len = snprintf(request, sizeof(request),
         "POST /api/receiver/stop HTTP/1.1\r\nHost: %s\r\n"
-        "X-Radio-Control: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", host);
+        "X-Radio-Control: 1\r\nX-Radio-RTP-Port: %u\r\n"
+        "Content-Length: 0\r\nConnection: close\r\n\r\n", host, (unsigned)port);
     if (len <= 0 || len >= (int)sizeof(request)) return;
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) {
@@ -715,12 +717,15 @@ static void bluetooth_task(void *arg)
         }
         uint32_t notify_ip = pending_stop_ip;
         uint32_t notify_generation = pending_stop_generation;
+        uint16_t notify_port = pending_stop_port;
         pending_stop_ip = pending_stop_generation = 0;
+        pending_stop_port = 0;
         xSemaphoreGive(lock);
         if (notify_ip) {
             stream_control_snapshot(&source);
-            if (source.ip == notify_ip && source.generation == notify_generation)
-                post_sender_stop(notify_ip);
+            if (source.blocked && source.ip == notify_ip &&
+                source.generation == notify_generation && source.port == notify_port)
+                post_sender_stop(notify_ip, notify_port);
         }
         if (recover) {
             /* Recheck after the unlocked HTTP operation. OTA may have
@@ -787,19 +792,21 @@ void bluetooth_pause_for_update(void)
     loss_pending = false;
     acl_at = 0;
     pending_stop_ip = pending_stop_generation = 0;
+    pending_stop_port = 0;
     auto_connect = false;
     atomic_store(&stream_output, false);
     if (link == CONNECTED || link == CONNECTING) disconnect_peer();
     xSemaphoreGive(lock);
 }
 
-bool bluetooth_remote_stop(uint32_t ip)
+bool bluetooth_remote_stop(uint32_t ip, uint16_t port)
 {
     if (!lock) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool accepted = operational && !updating && stream_stop_source(ip, 0);
+    bool accepted = operational && !updating && stream_stop_source(ip, 0, port);
     if (accepted) {
         pending_stop_ip = pending_stop_generation = 0;
+        pending_stop_port = 0;
         loss_pending = false;
         acl_at = 0;
         atomic_store(&stream_output, false);

@@ -348,6 +348,7 @@ void stream_control_snapshot(stream_control_t *out)
     *out = (stream_control_t){
         .ip = enabled ? source_ip : 0,
         .generation = source_generation,
+        .port = ntohs(source_port),
         .last_packet_us = enabled ? last_packet : 0,
         .active = enabled && active,
         .blocked = enabled && blocked
@@ -355,13 +356,14 @@ void stream_control_snapshot(stream_control_t *out)
     portEXIT_CRITICAL(&mux);
 }
 
-bool stream_stop_source(uint32_t ip, uint32_t generation)
+bool stream_stop_source(uint32_t ip, uint32_t generation, uint16_t port)
 {
     portENTER_CRITICAL(&mux);
     int64_t now = esp_timer_get_time();
     expire_source(now);
     bool match = enabled && ip != 0 && source_ip == ip &&
-        (!generation || source_generation == generation);
+        (!generation || source_generation == generation) &&
+        (port ? ntohs(source_port) == port : (generation || !active));
     if (match) {
         /* Never release a still-arriving stopped RTP source early. */
         blocked = true;

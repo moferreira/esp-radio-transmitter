@@ -12,6 +12,7 @@
  * locally accepted RTP source, not a server-side playback session. */
 typedef struct {
     uint32_t ip, generation;
+    uint16_t port; /* RTP source UDP port, host byte order. */
     int64_t last_packet_us;
     bool active, blocked;
 } stream_control_t;
@@ -26,8 +27,9 @@ bool stream_active(void);
 void stream_control_snapshot(stream_control_t *out);
 /* Latch the stopped source; reject its packets even after a gap.
  * A distinct source can start after two seconds of silence. A nonzero
- * generation also checks source identity. */
-bool stream_stop_source(uint32_t ip, uint32_t generation);
+ * generation also checks source identity. An external Stop (generation
+ * zero) must match the source port, or omit it only when RTP is inactive. */
+bool stream_stop_source(uint32_t ip, uint32_t generation, uint16_t port);
 /* Read-only snapshot for serial diagnostics; does not expire the source. */
 bool stream_debug_active(void);
 /* Register before stream_init; the first valid RTP packet wakes this task. */
