@@ -33,9 +33,9 @@ static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t *ring;
 static size_t capacity, read_pos, write_pos, used;
 static TaskHandle_t wakeup_task;
-static bool enabled, listening, active, started;
+static bool enabled, listening, active, started, blocked;
 static int64_t last_packet;
-static uint32_t source_ip, source_ssrc;
+static uint32_t source_ip, source_ssrc, source_generation;
 static uint16_t source_port, next_seq;
 typedef struct {
     bool starving;
@@ -66,9 +66,10 @@ static void clear_buffer(void)
 
 static void expire_source(int64_t now)
 {
-    if (active && now - last_packet >= SOURCE_TIMEOUT_US) {
-        active = false;
-        source_ip = 0;
+    if ((active || blocked) && now - last_packet >= SOURCE_TIMEOUT_US) {
+        active = blocked = false;
+        /* Retain the last accepted sender and time for HTTP Stop and the
+         * longer Bluetooth idle timeout. No PCM remains after expiry. */
         clear_buffer();
     }
 }
@@ -150,8 +151,17 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
     portENTER_CRITICAL(&mux);
     expire_source(now);
     if (!enabled) goto done;
+    if (blocked) {
+        /* Do not re-arm on the tail of a stopped stream, even if the
+         * HTTP notification failed. Only matching packets extend the hold. */
+        if (source_ip == from->sin_addr.s_addr &&
+            source_port == from->sin_port && source_ssrc == ssrc)
+            last_packet = now;
+        goto done;
+    }
     if (!active) {
         active = true;
+        if (++source_generation == 0) ++source_generation;
         source_ip = from->sin_addr.s_addr;
         source_port = from->sin_port;
         source_ssrc = ssrc;
@@ -223,7 +233,7 @@ static void receiver_task(void *arg)
         close(fd);
         portENTER_CRITICAL(&mux);
         listening = active = false;
-        source_ip = 0;
+        /* Preserve a stopped-source hold across UDP socket recovery. */
         clear_buffer();
         portEXIT_CRITICAL(&mux);
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -273,8 +283,9 @@ esp_err_t stream_init(bool debug_mode)
 void stream_disable(void)
 {
     portENTER_CRITICAL(&mux);
-    enabled = active = false;
+    enabled = active = blocked = false;
     source_ip = 0;
+    last_packet = 0;
     clear_buffer();
     portEXIT_CRITICAL(&mux);
 }
@@ -285,8 +296,9 @@ void stream_release_for_update(void)
      * Release the buffer outside the critical section. The RX task can
      * still drain UDP, but cannot access the detached buffer. */
     portENTER_CRITICAL(&mux);
-    enabled = active = false;
+    enabled = active = blocked = false;
     source_ip = 0;
+    last_packet = 0;
     clear_buffer();
     uint8_t *old = ring;
     ring = NULL;
@@ -319,6 +331,37 @@ bool stream_active(void)
     bool value = enabled && active;
     portEXIT_CRITICAL(&mux);
     return value;
+}
+
+void stream_control_snapshot(stream_control_t *out)
+{
+    portENTER_CRITICAL(&mux);
+    expire_source(esp_timer_get_time());
+    *out = (stream_control_t){
+        .ip = enabled ? source_ip : 0,
+        .generation = source_generation,
+        .last_packet_us = enabled ? last_packet : 0,
+        .active = enabled && active,
+        .blocked = enabled && blocked
+    };
+    portEXIT_CRITICAL(&mux);
+}
+
+bool stream_stop_source(uint32_t ip, uint32_t generation)
+{
+    portENTER_CRITICAL(&mux);
+    int64_t now = esp_timer_get_time();
+    expire_source(now);
+    bool match = enabled && ip != 0 && source_ip == ip &&
+        (!generation || source_generation == generation);
+    if (match) {
+        /* Never release a still-arriving stopped RTP source early. */
+        blocked = active || blocked;
+        active = false;
+        clear_buffer();
+    }
+    portEXIT_CRITICAL(&mux);
+    return match;
 }
 
 void stream_set_wakeup_task(TaskHandle_t task)

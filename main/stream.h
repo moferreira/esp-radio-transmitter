@@ -7,6 +7,13 @@
 #include "freertos/task.h"
 
 #define STREAM_PORT 5004
+/* All IPv4 addresses use network byte order. Generation identifies a
+ * locally accepted RTP source, not a server-side playback session. */
+typedef struct {
+    uint32_t ip, generation;
+    int64_t last_packet_us;
+    bool active, blocked;
+} stream_control_t;
 
 /* Diagnostics are allocated only in Debug Mode. */
 esp_err_t stream_init(bool debug_mode);
@@ -15,6 +22,10 @@ void stream_disable(void);
 void stream_release_for_update(void);
 bool stream_is_listening(void);
 bool stream_active(void);
+void stream_control_snapshot(stream_control_t *out);
+/* Reject packets from the stopped source until its two-second quiet
+ * interval expires. A nonzero generation also checks source identity. */
+bool stream_stop_source(uint32_t ip, uint32_t generation);
 /* Read-only snapshot for serial diagnostics; does not expire the source. */
 bool stream_debug_active(void);
 /* Register before stream_init; the first valid RTP packet wakes this task. */

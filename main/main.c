@@ -19,6 +19,7 @@
 #include "esp_wifi.h"
 #include "lwip/inet.h"
 #include "lwip/ip4_addr.h"
+#include "lwip/sockets.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "cJSON.h"
@@ -489,6 +490,22 @@ static esp_err_t firmware_handler(httpd_req_t *req)
     return firmware_upload(req, token, &restart_pending);
 }
 
+static esp_err_t receiver_stop_handler(httpd_req_t *req)
+{
+    if (setup_mode || pairing_mode || restart_pending || !bluetooth_available)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Receiver unavailable");
+    char control[4];
+    if (httpd_req_get_hdr_value_str(req, "X-Radio-Control", control, sizeof(control)) != ESP_OK ||
+        strcmp(control, "1") || req->content_len)
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Invalid receiver control request");
+    struct sockaddr_in peer = {0};
+    socklen_t len = sizeof(peer);
+    if (getpeername(httpd_req_to_sockfd(req), (struct sockaddr *)&peer, &len) != 0 ||
+        peer.sin_family != AF_INET || !bluetooth_remote_stop(peer.sin_addr.s_addr))
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not the RTP source");
+    return httpd_resp_sendstr(req, "OK");
+}
+
 static void start_web(void)
 {
     bool configuring = setup_mode || pairing_mode;
@@ -496,7 +513,7 @@ static void start_web(void)
     config.stack_size = configuring ? 8192 : 4096;
     config.max_open_sockets = configuring ? 3 : 2;
     config.lru_purge_enable = true;
-    config.max_uri_handlers = configuring ? 6 : 3;
+    config.max_uri_handlers = configuring ? 6 : 4;
     config.max_resp_headers = configuring ? 8 : 4;
     config.backlog_conn = 2;
     config.task_priority = configuring ? 5 : 3;
@@ -509,6 +526,7 @@ static void start_web(void)
     const httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = home_handler};
     const httpd_uri_t mode = {.uri = "/api/mode", .method = HTTP_POST, .handler = mode_handler};
     const httpd_uri_t firmware = {.uri = "/api/firmware", .method = HTTP_POST, .handler = firmware_handler};
+    const httpd_uri_t stop = {.uri = "/api/stop", .method = HTTP_POST, .handler = receiver_stop_handler};
     const httpd_uri_t factory = {.uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_handler};
     const httpd_uri_t configuration = {.uri = "/api/config", .method = HTTP_GET, .handler = config_handler};
     const httpd_uri_t network_routes[] = {
@@ -523,6 +541,7 @@ static void start_web(void)
     err = httpd_register_uri_handler(server, &root);
     if (err == ESP_OK && !setup_mode) err = httpd_register_uri_handler(server, &mode);
     if (err == ESP_OK && !configuring) err = httpd_register_uri_handler(server, &firmware);
+    if (err == ESP_OK && !configuring) err = httpd_register_uri_handler(server, &stop);
     if (err == ESP_OK && configuring) err = httpd_register_uri_handler(server, &configuration);
     if (err == ESP_OK && configuring) err = httpd_register_uri_handler(server, &factory);
     if (err == ESP_OK && setup_mode) {

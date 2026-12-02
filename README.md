@@ -14,7 +14,8 @@ ESP32, 4 MB flash, 240 MHz, ESP-IDF 5.5.x; no PSRAM dependency.
   No RTP audio receiver is allocated while configuring.
 - **Normal Mode:** If Wi-Fi and a Bluetooth peer are already saved, the ESP
   enters this mode automatically (unless Debug Mode was selected).
-  Reconnection to the saved speaker is automatic. The web page offers
+  Bluetooth connects to the saved speaker only when valid RTP is arriving.
+  The web page offers
   **Debug Mode**, **Factory Defaults** and **Firmware Update**. It has no periodic
   polling, JSON status API or stream statistics.
 - **Debug Mode:** Select Debug Mode on the normal page; the ESP saves a mode
@@ -35,7 +36,7 @@ ESP32, 4 MB flash, 240 MHz, ESP-IDF 5.5.x; no PSRAM dependency.
   0x15 (remote power off), whereas A2DP disc_rsn=0 only means normal
   disconnection. A speaker may not report a specific power-off reason.
   These event logs are enabled only in Debug Mode with a saved peer;
-  no extra periodic task or change to reconnection policy. Standard
+  no extra periodic task. Standard
   application/IDF logs up to INFO are enabled. The web page offers
   **Normal Mode**, **Factory Defaults** and **Firmware Update**. Reopen the root page after
   a mode-change reboot.
@@ -47,11 +48,44 @@ Factory Defaults. A speaker may remember an old bond after factory reset.
 
 The HTTP server remains available on port 80. Setup uses the larger
 configuration server; operational modes use a 4 KiB server stack, two
-client sockets, GET /, POST /api/mode and POST /api/firmware. Forms carry a per-boot
+client sockets, GET /, POST /api/mode, POST /api/firmware and POST /api/stop. Forms carry a per-boot
 CSRF token; the normal/debug page performs no requests after loading unless
 the user clicks a button. HTTP and RTP are unauthenticated/unencrypted:
 use a trusted LAN only. Never expose them to the Internet. Setup AP is
 open by design; Wi-Fi credentials are stored in unencrypted NVS.
+
+## Stream-driven Bluetooth control
+
+No Play API, polling, permanent HTTP client or configured server address.
+Valid RTP starts connection attempts; failed attempts are retried after
+five seconds when RTP continues (an in-flight attempt can take up to 30
+seconds). An abnormal A2DP loss is retried. A normal unexpected A2DP
+disconnect from an established link, or explicit HCI remote power-off,
+suppresses playback and schedules one HTTP POST /api/receiver/stop to
+the RTP sender's IPv4 address, port 80. HCI 0x00 by itself is not used as
+proof of power-off. A failed initial connection never requests Stop.
+
+The sender first terminates VLC on a user Stop, then POSTs /api/stop
+to the ESP's port 80. Both requests are empty with X-Radio-Control: 1.
+The ESP accepts Stop only from the most recent RTP source address.
+Locally requested disconnects (Stop, idle, connection timeout or OTA)
+do not echo Stop. The existing RTP source tuple (IP, port, SSRC) is
+suppressed until two seconds without packets, even if HTTP fails;
+a new stream can then start normally. A Bluetooth link with no RTP for
+30 seconds is disconnected (RADIO_IDLE_DISCONNECT_SECONDS in bluetooth.c).
+A normal A2DP disconnection can have causes other than the power button.
+
+If DISCONNECTING never completes, recovery restarts the ESP after 15
+seconds, deferred during an OTA or while a deliberately suppressed stream
+continues. Recovery does not assume the BT stack is disconnected.
+The short outbound HTTP exchange is bounded to 1.5 seconds and runs
+outside callbacks/locks, on the existing Bluetooth task. An unacknowledged
+Stop is not retried blindly; the local stream remains suppressed.
+Trusted LAN only: the control header prevents ordinary browser form
+requests but is not cryptographic authentication.
+
+Deploy the matching web_radio update before the ESP firmware. The
+existing RTP format, buffer algorithm and setup/pairing procedure remain.
 
 ## Build and update
 

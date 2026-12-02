@@ -6,6 +6,11 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <errno.h>
+#include <fcntl.h>
+#include "lwip/sockets.h"
+#include "lwip/ip4_addr.h"
+#include "esp_system.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -23,8 +28,16 @@
 
 #define MAX_DEVICES 24
 #define NAME_SIZE 249
-#define RETRY_US (10LL * 1000000)
+#define RETRY_US (5LL * 1000000)
 #define CONNECT_US (30LL * 1000000)
+#define DISCONNECT_US (15LL * 1000000)
+#define MEDIA_TIMEOUT_US (10LL * 1000000)
+/* Configurable at build time; must exceed the RTP source-lock timeout. */
+#ifndef RADIO_IDLE_DISCONNECT_SECONDS
+#define RADIO_IDLE_DISCONNECT_SECONDS 30
+#endif
+#define IDLE_DISCONNECT_US (RADIO_IDLE_DISCONNECT_SECONDS * 1000000LL)
+#define HTTP_STOP_US 1500000LL
 
 static const char *TAG = "bluetooth";
 typedef struct {
@@ -55,6 +68,13 @@ static atomic_bool stream_output;
 static int64_t next_media_attempt;
 /* Immutable after initialization; no extra polling in Normal Mode. */
 static bool debug_enabled;
+/* Pairing remains manual; only a boot with a saved peer is operational. */
+static bool operational, updating;
+static int64_t disconnect_deadline;
+static uint32_t pending_stop_ip, pending_stop_generation;
+/* GAP may report explicit power-off after the A2DP disconnect event. */
+static uint32_t lost_generation;
+static int64_t lost_at;
 
 static bool has_peer(const peer_t *p)
 {
@@ -271,12 +291,98 @@ static esp_err_t disconnect_peer(void)
     if (link != CONNECTED && link != CONNECTING) return ESP_ERR_INVALID_STATE;
     atomic_store(&stream_output, false);
     esp_err_t err = esp_a2d_source_disconnect(target.mac);
-    if (err == ESP_OK) {
+    if (err == ESP_OK || operational) {
+        /* In operational mode even a rejected request needs bounded
+         * recovery. Do not pretend the stack is already disconnected. */
         link = DISCONNECTING;
-        set_message("Disconnecting");
-    } else set_error("Disconnect failed", err);
+        disconnect_deadline = esp_timer_get_time() + DISCONNECT_US;
+    }
+    if (err == ESP_OK) set_message("Disconnecting");
+    else set_error("Disconnect failed", err);
     debug_request("DISCONNECT_REQUEST", err);
     return err;
+}
+
+/* Lock held. Suppress locally before scheduling the network notification;
+ * the callback must not perform network I/O or wait for the sender. */
+static void speaker_stop(const stream_control_t *source)
+{
+    if (!operational || updating || !source->ip || source->blocked ||
+        !source->last_packet_us ||
+        esp_timer_get_time() - source->last_packet_us >= IDLE_DISCONNECT_US)
+        return;
+    if (!stream_stop_source(source->ip, source->generation)) return;
+    atomic_store(&stream_output, false);
+    pending_stop_ip = source->ip;
+    pending_stop_generation = source->generation;
+    lost_generation = 0;
+    set_message("Speaker disconnected normally; stopping stream");
+    if (bt_task_handle) xTaskNotifyGive(bt_task_handle);
+}
+
+/* One short, nonblocking TCP transaction, outside the Bluetooth lock and
+ * callbacks. No permanent HTTP client/task, TLS or dynamic JSON buffers. */
+static bool socket_ready(int fd, bool writing, int64_t deadline)
+{
+    for (;;) {
+        int64_t left = deadline - esp_timer_get_time();
+        if (left <= 0) return false;
+        struct timeval tv = {.tv_sec = left / 1000000, .tv_usec = left % 1000000};
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(fd, &set);
+        int n = select(fd + 1, writing ? NULL : &set,
+                       writing ? &set : NULL, NULL, &tv);
+        if (n > 0) return true;
+        if (n == 0 || errno != EINTR) return false;
+    }
+}
+
+static void post_sender_stop(uint32_t ip)
+{
+    char host[16], request[160], response[13] = {0};
+    ip4_addr_t addr = {.addr = ip};
+    if (!ip4addr_ntoa_r(&addr, host, sizeof(host))) return;
+    /* Only the agreed local HTTP endpoint, not an arbitrary supplied URL. */
+    int len = snprintf(request, sizeof(request),
+        "POST /api/receiver/stop HTTP/1.1\r\nHost: %s\r\n"
+        "X-Radio-Control: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", host);
+    if (len <= 0 || len >= (int)sizeof(request)) return;
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        ESP_LOGW(TAG, "STOP notification: socket unavailable");
+        return;
+    }
+    int64_t deadline = esp_timer_get_time() + HTTP_STOP_US;
+    bool ok = false;
+    struct sockaddr_in remote = {
+        .sin_family = AF_INET, .sin_port = htons(80), .sin_addr.s_addr = ip
+    };
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) goto done;
+    if (connect(fd, (struct sockaddr *)&remote, sizeof(remote)) < 0) {
+        if (errno != EINPROGRESS && errno != EWOULDBLOCK) goto done;
+        if (!socket_ready(fd, true, deadline)) goto done;
+        int error = 0;
+        socklen_t size = sizeof(error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) < 0 || error) goto done;
+    }
+    for (int sent = 0; sent < len;) {
+        if (!socket_ready(fd, true, deadline)) goto done;
+        int n = send(fd, request + sent, len - sent, 0);
+        if (n > 0) sent += n;
+        else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) goto done;
+    }
+    for (size_t got = 0; got < sizeof(response) - 1;) {
+        if (!socket_ready(fd, false, deadline)) goto done;
+        int n = recv(fd, response + got, sizeof(response) - 1 - got, 0);
+        if (n > 0) got += n;
+        else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) goto done;
+    }
+    ok = !strncmp(response, "HTTP/1.", 7) && response[8] == ' ' && response[9] == '2';
+done:
+    close(fd);
+    if (ok) ESP_LOGI(TAG, "STOP notification to %s acknowledged", host);
+    else ESP_LOGW(TAG, "STOP notification to %s not acknowledged; source remains suppressed", host);
 }
 
 static void finish_forget(void)
@@ -342,6 +448,17 @@ static void gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p)
     case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT:
         debug_acl("DISCONNECT_COMPLETE", p->acl_disconn_cmpl_stat.bda,
                   p->acl_disconn_cmpl_stat.handle, p->acl_disconn_cmpl_stat.reason);
+        /* 0x00 alone is not a power-off indication. A specific 0x15
+         * may arrive before A2DP or just after an abnormal A2DP event. */
+        if (operational && !updating && same_mac(p->acl_disconn_cmpl_stat.bda, target.mac) &&
+            p->acl_disconn_cmpl_stat.reason == ESP_BT_STATUS_HCI_PEER_POWER_OFF) {
+            stream_control_t source;
+            stream_control_snapshot(&source);
+            if (link == CONNECTED || (link == IDLE && lost_generation &&
+                lost_generation == source.generation &&
+                esp_timer_get_time() - lost_at < RETRY_US))
+                speaker_stop(&source);
+        }
         break;
     case ESP_BT_GAP_DISC_RES_EVT:
         if (scanning) remember_result(p);
@@ -434,9 +551,22 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
                 device_count = 0;
             }
         } else if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+            /* Only a previously established link can signal user Stop.
+             * A failed connect/cancel or our own Stop must not stop VLC. */
+            if (operational && !updating && link == CONNECTED) {
+                stream_control_t source;
+                stream_control_snapshot(&source);
+                if (p->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL)
+                    speaker_stop(&source);
+                else if (source.active && !source.blocked) {
+                    lost_generation = source.generation;
+                    lost_at = esp_timer_get_time();
+                }
+            }
             atomic_store(&stream_output, false);
             media = MEDIA_IDLE;
             link = IDLE;
+            disconnect_deadline = 0;
             retry_at = esp_timer_get_time() + RETRY_US;
             set_message("Disconnected");
             finish_forget();
@@ -471,7 +601,7 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
 static esp_err_t start_media(void)
 {
     media = MEDIA_STARTING;
-    media_deadline = esp_timer_get_time() + RETRY_US;
+    media_deadline = esp_timer_get_time() + MEDIA_TIMEOUT_US;
     esp_err_t err = esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
     if (err != ESP_OK) {
         media = MEDIA_IDLE;
@@ -488,20 +618,40 @@ static void bluetooth_task(void *arg)
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
         xSemaphoreTake(lock, portMAX_DELAY);
         int64_t now = esp_timer_get_time();
+        stream_control_t source;
+        stream_control_snapshot(&source);
+        /* A fresh source can start immediately; the retry deadline still
+         * applies after a failed attempt. No connection without RTP. */
         if (ready && !scanning && !forget_pending && auto_connect && link == IDLE &&
-            has_peer(&saved) && now >= retry_at) connect_peer(&saved);
+            has_peer(&saved) && now >= retry_at &&
+            (!operational || source.active)) {
+            lost_generation = 0;
+            connect_peer(&saved);
+        }
+        if (operational && !updating && (link == CONNECTED || link == CONNECTING) &&
+            (source.blocked || !source.last_packet_us ||
+             now - source.last_packet_us >= IDLE_DISCONNECT_US)) {
+            debug_request("STREAM_STOP_OR_IDLE", ESP_OK);
+            disconnect_peer();
+        }
         if (link == CONNECTING && now >= connect_at) {
             debug_request("CONNECT_TIMEOUT", ESP_ERR_TIMEOUT);
             disconnect_peer();
             connect_at = now + CONNECT_US;
         }
+        /* The stack is stuck if it never acknowledges disconnect.
+         * Reboot only when the old stopped stream is no longer arriving,
+         * so recovery cannot wake a deliberately switched-off speaker.
+         * Never interrupt an OTA upload. */
+        bool recover = operational && !updating && link == DISCONNECTING &&
+            disconnect_deadline && now >= disconnect_deadline && !source.blocked;
         if (link == CONNECTED && media == MEDIA_IDLE && now >= next_media_attempt &&
             stream_active()) start_media();
         if (media == MEDIA_PLAYING && !stream_active()) {
             atomic_store(&stream_output, false);
             if (esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND) == ESP_OK) {
                 media = MEDIA_STOPPING;
-                media_deadline = now + RETRY_US;
+                media_deadline = now + MEDIA_TIMEOUT_US;
             } else {
                 media = MEDIA_IDLE;
                 set_message("Audio muted; suspend failed");
@@ -513,7 +663,26 @@ static void bluetooth_task(void *arg)
             next_media_attempt = now + 2000000;
             set_message("Audio command timed out");
         }
+        uint32_t notify_ip = pending_stop_ip;
+        uint32_t notify_generation = pending_stop_generation;
+        pending_stop_ip = pending_stop_generation = 0;
         xSemaphoreGive(lock);
+        if (notify_ip) {
+            stream_control_snapshot(&source);
+            if (source.ip == notify_ip && source.generation == notify_generation)
+                post_sender_stop(notify_ip);
+        }
+        if (recover) {
+            /* Recheck after the unlocked HTTP operation. OTA may have
+             * started or a delayed disconnect callback may have arrived. */
+            xSemaphoreTake(lock, portMAX_DELAY);
+            stream_control_snapshot(&source);
+            if (!updating && link == DISCONNECTING && !source.blocked) {
+                ESP_LOGW(TAG, "DISCONNECTING timeout; restarting Bluetooth system");
+                esp_restart();
+            }
+            xSemaphoreGive(lock);
+        }
     }
 }
 
@@ -522,7 +691,8 @@ esp_err_t bluetooth_init(bool debug_mode)
     lock = xSemaphoreCreateMutex();
     if (!lock) return ESP_ERR_NO_MEM;
     load_peer();
-    debug_enabled = debug_mode && has_peer(&saved);
+    operational = has_peer(&saved);
+    debug_enabled = debug_mode && operational;
     esp_bt_controller_config_t config = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     esp_err_t err;
     /* Release unused BLE controller memory before initializing Classic BT. */
@@ -561,10 +731,29 @@ void bluetooth_pause_for_update(void)
 {
     if (!lock) return;
     xSemaphoreTake(lock, portMAX_DELAY);
+    updating = true;
+    pending_stop_ip = pending_stop_generation = 0;
     auto_connect = false;
     atomic_store(&stream_output, false);
     if (link == CONNECTED || link == CONNECTING) disconnect_peer();
     xSemaphoreGive(lock);
+}
+
+bool bluetooth_remote_stop(uint32_t ip)
+{
+    if (!lock) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool accepted = operational && !updating && stream_stop_source(ip, 0);
+    if (accepted) {
+        pending_stop_ip = pending_stop_generation = 0;
+        lost_generation = 0;
+        atomic_store(&stream_output, false);
+        if (link == CONNECTED || link == CONNECTING) disconnect_peer();
+        set_message("Stop requested by media server");
+    }
+    xSemaphoreGive(lock);
+    if (accepted && bt_task_handle) xTaskNotifyGive(bt_task_handle);
+    return accepted;
 }
 
 bool bluetooth_has_saved_peer(void)
@@ -592,6 +781,7 @@ void bluetooth_debug_report(void)
     if (!lock) return;
     char mac[18] = "";
     bool connected, playing, is_ready, reconnect, is_scanning, forgetting, rtp;
+    stream_control_t source;
     link_state_t state;
     media_state_t media_state;
     int64_t retry_ms = -1, connect_ms = -1;
@@ -604,7 +794,8 @@ void bluetooth_debug_report(void)
     reconnect = auto_connect;
     is_scanning = scanning;
     forgetting = forget_pending;
-    rtp = stream_debug_active();
+    stream_control_snapshot(&source);
+    rtp = source.active;
     int64_t now = esp_timer_get_time();
     if (link == IDLE && auto_connect && has_peer(&saved))
         retry_ms = retry_at > now ? (retry_at - now) / 1000 : 0;
@@ -615,8 +806,8 @@ void bluetooth_debug_report(void)
     ESP_LOGI(TAG, "ready=%d connected=%d playing=%d peer=%s BT task stack minimum free=%u B",
              is_ready, connected, playing, mac,
              bt_task_handle ? (unsigned)uxTaskGetStackHighWaterMark(bt_task_handle) : 0);
-    ESP_LOGI(TAG, "BT_DIAG STATUS link=%s media=%s rtp=%d auto_connect=%d scanning=%d forgetting=%d retry_ms=%" PRId64 " connect_timeout_ms=%" PRId64,
-             link_name(state), media_name(media_state), rtp, reconnect,
+    ESP_LOGI(TAG, "BT_DIAG STATUS link=%s media=%s rtp=%d suppressed=%d auto_connect=%d scanning=%d forgetting=%d retry_ms=%" PRId64 " connect_timeout_ms=%" PRId64,
+             link_name(state), media_name(media_state), rtp, source.blocked, reconnect,
              is_scanning, forgetting, retry_ms, connect_ms);
 }
 
