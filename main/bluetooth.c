@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/time.h>
 #include "lwip/sockets.h"
 #include "lwip/ip4_addr.h"
 #include "esp_system.h"
@@ -71,7 +72,7 @@ static bool debug_enabled;
 /* Pairing remains manual; only a boot with a saved peer is operational. */
 static bool operational, updating;
 static int64_t disconnect_deadline;
-static uint32_t pending_stop_ip, pending_stop_generation;
+static uint32_t pending_stop_ip, pending_stop_generation, attempt_generation;
 /* GAP may report explicit power-off after the A2DP disconnect event. */
 static uint32_t lost_generation;
 static int64_t lost_at;
@@ -295,6 +296,7 @@ static esp_err_t disconnect_peer(void)
         /* In operational mode even a rejected request needs bounded
          * recovery. Do not pretend the stack is already disconnected. */
         link = DISCONNECTING;
+        if (operational) media = MEDIA_IDLE;
         disconnect_deadline = esp_timer_get_time() + DISCONNECT_US;
     }
     if (err == ESP_OK) set_message("Disconnecting");
@@ -531,7 +533,7 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p)
             break;
         }
         if (p->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
-            if (link == DISCONNECTING || forget_pending) {
+            if (link == DISCONNECTING || forget_pending || updating) {
                 esp_a2d_source_disconnect(target.mac);
                 break;
             }
@@ -622,10 +624,11 @@ static void bluetooth_task(void *arg)
         stream_control_snapshot(&source);
         /* A fresh source can start immediately; the retry deadline still
          * applies after a failed attempt. No connection without RTP. */
-        if (ready && !scanning && !forget_pending && auto_connect && link == IDLE &&
-            has_peer(&saved) && now >= retry_at &&
-            (!operational || source.active)) {
+        if (ready && !scanning && !forget_pending && !updating && auto_connect && link == IDLE &&
+            has_peer(&saved) && (!operational || source.active) &&
+            (now >= retry_at || (operational && source.generation != attempt_generation))) {
             lost_generation = 0;
+            attempt_generation = source.generation;
             connect_peer(&saved);
         }
         if (operational && !updating && (link == CONNECTED || link == CONNECTING) &&
@@ -643,11 +646,13 @@ static void bluetooth_task(void *arg)
          * Reboot only when the old stopped stream is no longer arriving,
          * so recovery cannot wake a deliberately switched-off speaker.
          * Never interrupt an OTA upload. */
+        bool stopped_packets_arriving = source.blocked &&
+            now - source.last_packet_us < STREAM_SOURCE_TIMEOUT_US;
         bool recover = operational && !updating && link == DISCONNECTING &&
-            disconnect_deadline && now >= disconnect_deadline && !source.blocked;
-        if (link == CONNECTED && media == MEDIA_IDLE && now >= next_media_attempt &&
+            disconnect_deadline && now >= disconnect_deadline && !stopped_packets_arriving;
+        if (!updating && link == CONNECTED && media == MEDIA_IDLE && now >= next_media_attempt &&
             stream_active()) start_media();
-        if (media == MEDIA_PLAYING && !stream_active()) {
+        if (!updating && link == CONNECTED && media == MEDIA_PLAYING && !stream_active()) {
             atomic_store(&stream_output, false);
             if (esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND) == ESP_OK) {
                 media = MEDIA_STOPPING;
@@ -677,7 +682,9 @@ static void bluetooth_task(void *arg)
              * started or a delayed disconnect callback may have arrived. */
             xSemaphoreTake(lock, portMAX_DELAY);
             stream_control_snapshot(&source);
-            if (!updating && link == DISCONNECTING && !source.blocked) {
+            if (!updating && link == DISCONNECTING && disconnect_deadline &&
+                esp_timer_get_time() >= disconnect_deadline &&
+                (!source.blocked || esp_timer_get_time() - source.last_packet_us >= STREAM_SOURCE_TIMEOUT_US)) {
                 ESP_LOGW(TAG, "DISCONNECTING timeout; restarting Bluetooth system");
                 esp_restart();
             }
@@ -784,7 +791,7 @@ void bluetooth_debug_report(void)
     stream_control_t source;
     link_state_t state;
     media_state_t media_state;
-    int64_t retry_ms = -1, connect_ms = -1;
+    int64_t retry_ms = -1, connect_ms = -1, disconnect_ms = -1;
     xSemaphoreTake(lock, portMAX_DELAY);
     state = link;
     media_state = media;
@@ -797,18 +804,20 @@ void bluetooth_debug_report(void)
     stream_control_snapshot(&source);
     rtp = source.active;
     int64_t now = esp_timer_get_time();
-    if (link == IDLE && auto_connect && has_peer(&saved))
+    if (link == IDLE && auto_connect && has_peer(&saved) && (!operational || rtp))
         retry_ms = retry_at > now ? (retry_at - now) / 1000 : 0;
     if (link == CONNECTING)
         connect_ms = connect_at > now ? (connect_at - now) / 1000 : 0;
+    if (link == DISCONNECTING && disconnect_deadline)
+        disconnect_ms = disconnect_deadline > now ? (disconnect_deadline - now) / 1000 : 0;
     if (has_peer(&saved)) format_mac(saved.mac, mac);
     xSemaphoreGive(lock);
     ESP_LOGI(TAG, "ready=%d connected=%d playing=%d peer=%s BT task stack minimum free=%u B",
              is_ready, connected, playing, mac,
              bt_task_handle ? (unsigned)uxTaskGetStackHighWaterMark(bt_task_handle) : 0);
-    ESP_LOGI(TAG, "BT_DIAG STATUS link=%s media=%s rtp=%d suppressed=%d auto_connect=%d scanning=%d forgetting=%d retry_ms=%" PRId64 " connect_timeout_ms=%" PRId64,
+    ESP_LOGI(TAG, "BT_DIAG STATUS link=%s media=%s rtp=%d suppressed=%d auto_connect=%d scanning=%d forgetting=%d retry_ms=%" PRId64 " connect_timeout_ms=%" PRId64 " disconnect_timeout_ms=%" PRId64,
              link_name(state), media_name(media_state), rtp, source.blocked, reconnect,
-             is_scanning, forgetting, retry_ms, connect_ms);
+             is_scanning, forgetting, retry_ms, connect_ms, disconnect_ms);
 }
 
 static cJSON *peer_json(const peer_t *p)

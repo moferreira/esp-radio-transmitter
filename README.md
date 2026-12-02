@@ -30,8 +30,8 @@ ESP32, 4 MB flash, 240 MHz, ESP-IDF 5.5.x; no PSRAM dependency.
   A2DP connection-state events, and GAP ACL connection/disconnection
   completion events (peer MAC, ESP status, decoded HCI reason, link/media
   state and active RTP). The existing five-second report includes link
-  state, automatic reconnection flag, and remaining retry/connect timeout
-  in milliseconds (-1 means not applicable). The HCI and A2DP reason
+  state, automatic reconnection flag, suppressed source and remaining
+  retry/connect/disconnect timeouts in milliseconds (-1 means not applicable). The HCI and A2DP reason
   namespaces are different: e.g. ESP status 0x115 corresponds to HCI
   0x15 (remote power off), whereas A2DP disc_rsn=0 only means normal
   disconnection. A speaker may not report a specific power-off reason.
@@ -69,9 +69,12 @@ The sender first terminates VLC on a user Stop, then POSTs /api/stop
 to the ESP's port 80. Both requests are empty with X-Radio-Control: 1.
 The ESP accepts Stop only from the most recent RTP source address.
 Locally requested disconnects (Stop, idle, connection timeout or OTA)
-do not echo Stop. The existing RTP source tuple (IP, port, SSRC) is
-suppressed until two seconds without packets, even if HTTP fails;
-a new stream can then start normally. A Bluetooth link with no RTP for
+do not echo Stop. The stopped RTP source tuple (IP, port, SSRC) stays
+suppressed, even through a temporary packet gap or a failed HTTP request.
+A different tuple can start after two seconds of silence from the old
+source. VLC generates a new SSRC/source port when Play starts a new
+process; a custom sender reusing the exact tuple must change it or reset
+the ESP to re-arm. A Bluetooth link with no RTP for
 30 seconds is disconnected (RADIO_IDLE_DISCONNECT_SECONDS in bluetooth.c).
 A normal A2DP disconnection can have causes other than the power button.
 

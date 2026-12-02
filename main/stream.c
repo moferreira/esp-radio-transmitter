@@ -20,7 +20,6 @@
 
 #define FRAME_BYTES 4U
 #define BYTES_PER_SEC 176400U
-#define SOURCE_TIMEOUT_US 2000000LL
 #define MAX_PACKET 2048
 #define RTP_TASK_PRIORITY 16
 #define PAYLOAD_L16_STEREO 10
@@ -66,8 +65,8 @@ static void clear_buffer(void)
 
 static void expire_source(int64_t now)
 {
-    if ((active || blocked) && now - last_packet >= SOURCE_TIMEOUT_US) {
-        active = blocked = false;
+    if (active && now - last_packet >= STREAM_SOURCE_TIMEOUT_US) {
+        active = false;
         /* Retain the last accepted sender and time for HTTP Stop and the
          * longer Bluetooth idle timeout. No PCM remains after expiry. */
         clear_buffer();
@@ -155,9 +154,14 @@ static void receive_packet(uint8_t *p, size_t n, const struct sockaddr_in *from)
         /* Do not re-arm on the tail of a stopped stream, even if the
          * HTTP notification failed. Only matching packets extend the hold. */
         if (source_ip == from->sin_addr.s_addr &&
-            source_port == from->sin_port && source_ssrc == ssrc)
+            source_port == from->sin_port && source_ssrc == ssrc) {
             last_packet = now;
-        goto done;
+            goto done;
+        }
+        /* A new VLC process uses a distinct RTP tuple. It may start
+         * once the previous source has been quiet for two seconds. */
+        if (now - last_packet < STREAM_SOURCE_TIMEOUT_US) goto done;
+        blocked = false;
     }
     if (!active) {
         active = true;
@@ -319,7 +323,7 @@ bool stream_debug_active(void)
 {
     portENTER_CRITICAL(&mux);
     bool value = enabled && active &&
-        esp_timer_get_time() - last_packet < SOURCE_TIMEOUT_US;
+        esp_timer_get_time() - last_packet < STREAM_SOURCE_TIMEOUT_US;
     portEXIT_CRITICAL(&mux);
     return value;
 }
@@ -356,7 +360,7 @@ bool stream_stop_source(uint32_t ip, uint32_t generation)
         (!generation || source_generation == generation);
     if (match) {
         /* Never release a still-arriving stopped RTP source early. */
-        blocked = active || blocked;
+        blocked = true;
         active = false;
         clear_buffer();
     }

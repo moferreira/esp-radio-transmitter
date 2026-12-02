@@ -7,6 +7,7 @@
 #include "freertos/task.h"
 
 #define STREAM_PORT 5004
+#define STREAM_SOURCE_TIMEOUT_US 2000000LL
 /* All IPv4 addresses use network byte order. Generation identifies a
  * locally accepted RTP source, not a server-side playback session. */
 typedef struct {
@@ -23,8 +24,9 @@ void stream_release_for_update(void);
 bool stream_is_listening(void);
 bool stream_active(void);
 void stream_control_snapshot(stream_control_t *out);
-/* Reject packets from the stopped source until its two-second quiet
- * interval expires. A nonzero generation also checks source identity. */
+/* Latch the stopped source; reject its packets even after a gap.
+ * A distinct source can start after two seconds of silence. A nonzero
+ * generation also checks source identity. */
 bool stream_stop_source(uint32_t ip, uint32_t generation);
 /* Read-only snapshot for serial diagnostics; does not expire the source. */
 bool stream_debug_active(void);

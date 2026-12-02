@@ -126,8 +126,9 @@ static void upload_task(void *arg)
     size_t remaining = req->content_len;
     int64_t deadline = esp_timer_get_time() + OTA_DEADLINE_US;
 
-    stream_release_for_update();
+    /* Disable Bluetooth recovery before releasing the RTP source. */
     bluetooth_pause_for_update();
+    stream_release_for_update();
     buf = malloc(OTA_CHUNK);
     if (!buf) {
         error = "Not enough update memory. Restarting previous firmware.";
